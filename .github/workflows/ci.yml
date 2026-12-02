@@ -123,3 +123,20 @@ jobs:
           cd "$RUNNER_TEMP"
           "$RUNNER_TEMP/asyncnacos-wheel-test/bin/python" -c \
             "import asyncnacos; from importlib.metadata import version; assert asyncnacos.__version__ == version('asyncnacos'); import asyncnacos.config, asyncnacos.naming, asyncnacos.lock, asyncnacos.sync"
+
+  # The one check that branch protection requires, so the matrix can change
+  # without editing the ruleset.
+  required:
+    name: Required checks
+    if: always()
+    needs: [unit, lowest, integration, quality]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every check to pass
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for result in $RESULTS; do
+            test "$result" = success
+          done

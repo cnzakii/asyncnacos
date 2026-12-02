@@ -12,33 +12,32 @@
   <a href="https://github.com/cnzakii/asyncnacos/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
 </p>
 
-asyncnacos talks to Nacos 2.x and 3.x servers over the Nacos gRPC protocol. It
-reads, publishes and watches configuration, registers and discovers service
-instances, and holds distributed locks, with a blocking API for code that does
-not run an event loop.
+asyncnacos talks to Nacos 2.x and 3.x servers over the Nacos gRPC protocol,
+with an async API and a blocking one.
 
 > asyncnacos is currently alpha software. Its public API may change before the
 > first stable release.
 
-## Why asyncnacos
+## Features
 
-The official [nacos-sdk-python](https://github.com/nacos-group/nacos-sdk-python)
-follows the design of the Java client: you create a service, register
-callbacks, and pair every start with a stop, such as `add_listener()` with
-`remove_listener()`, `subscribe()` with `unsubscribe()` and the service with
-`shutdown()`.
-
-asyncnacos follows the shape of async Python instead. What you open is a block,
-and what the server pushes is a loop:
-
-```python
-async with config.watch("app.yaml") as values:
-    async for item in values:
-        reload(item)
-```
-
-Leaving a block undoes what it did, whether it ends normally, by an exception
-or by cancellation, and errors reach your code rather than a callback's log.
+- **Pythonic API**: what you open is an `async with` block that cleans up when
+  it ends, and changes arrive through `async for`, where the official
+  [nacos-sdk-python](https://github.com/nacos-group/nacos-sdk-python) follows
+  the design of the Java client.
+- **Configuration**: read, publish and remove configurations, with
+  compare-and-swap publishing; watch one for changes, or watch which
+  configurations match a pattern; encrypt content with filters.
+- **Service discovery**: register ephemeral or persistent instances; list
+  instances and services; pick one healthy instance by weight; subscribe to
+  changes, or watch which services match a pattern.
+- **Distributed locks**: wait for a lock or try it without waiting; the client
+  renews the lock while you hold it.
+- **Failover**: after a reconnection the client restores its registrations,
+  subscriptions and watches; snapshots answer reads when no server does, and
+  failover files override what the server says.
+- **Blocking API**: the same clients for code that does not run an event loop.
+- **Typed**: typed exceptions, immutable models, and type hints for editors
+  and type checkers.
 
 ## Installation
 
@@ -53,6 +52,35 @@ uv add asyncnacos
 ```
 
 asyncnacos supports CPython 3.11 through 3.14 on Linux, macOS and Windows.
+
+## Quick start
+
+```python
+import asyncio
+
+from asyncnacos.config import ConfigClient
+
+
+async def main() -> None:
+    # Connect to Nacos; the client disconnects when the block ends.
+    async with ConfigClient(servers=["127.0.0.1:8848"]) as config:
+        # Follow app.yaml: the loop gets its current content first,
+        # then the new content after each change.
+        async with config.watch("app.yaml") as changes:
+            async for item in changes:
+                if item is None:
+                    print("app.yaml does not exist yet")
+                else:
+                    print("apply the new settings:", item.content)
+
+
+asyncio.run(main())
+```
+
+Each service has its client: `ConfigClient` in `asyncnacos.config`,
+`NamingClient` in `asyncnacos.naming` and `LockClient` in `asyncnacos.lock`.
+A client connects when its `async with` block starts and disconnects when the
+block ends. The examples below run inside such a block.
 
 ## Compatibility
 
@@ -70,60 +98,251 @@ CI tests the newest release of Nacos 2.3, 2.5 and each 3.x line.
 raises `UnsupportedError` there.
 ² Not supported: the AI APIs of Nacos still change from release to release.
 
-## Examples
+## Connecting
 
-### Configuration
+All clients take the same arguments; `asyncnacos.ClientArgs` describes each
+of them. Creating a client only checks them, and nothing connects until the
+client is entered.
 
 ```python
-from asyncnacos import PasswordAuth
+import os
+
+from asyncnacos import TLS, PasswordAuth
 from asyncnacos.config import ConfigClient
 
-async with ConfigClient(servers=["127.0.0.1:8848"], auth=PasswordAuth("nacos", "secret")) as config:
-    item = await config.get("app.yaml")  # a ConfigItem, or None if it does not exist
-    await config.publish("app.yaml", "debug: false", type="yaml")
-
-    async with config.watch("app.yaml") as values:
-        async for item in values:  # the current value, then each change; None once removed
-            print(item)
+config = ConfigClient(
+    servers=["nacos-1:8848", "nacos-2:8848"],
+    namespace="staging",
+    auth=PasswordAuth("nacos", os.environ["NACOS_PASSWORD"]),
+    tls=TLS(ca="ca.pem"),
+    timeout=5.0,
+)
 ```
 
-### Service discovery
+- `servers` lists `host:port` addresses of the HTTP port; the client reaches
+  gRPC on that port plus 1000, or plus `grpc_port_offset`. Pass an
+  `AddressServer` instead to read the list from an address server.
+- `auth` takes `PasswordAuth` for a Nacos user, which logs in and renews its
+  token, or `AccessKeyAuth` for an access key pair that signs each request.
+- `tls` enables TLS on gRPC, with the CA, client certificate and key you give.
+
+## Configuration
+
+### Read, publish and remove
+
+```python
+from asyncnacos import ConflictError
+
+item = await config.get("app.yaml", group="DEFAULT_GROUP")  # None if it does not exist
+if item is not None:
+    print(item.content, item.type, item.md5)
+
+await config.publish("app.yaml", "debug: true", type="yaml")
+
+# Compare and swap: publish only if the content still has the MD5 that was read.
+item = await config.get("app.yaml")
+try:
+    await config.publish("app.yaml", "debug: false", type="yaml", cas_md5=item.md5)
+except ConflictError:
+    print("someone changed it first")
+
+await config.remove("app.yaml")
+```
+
+The server may acknowledge a publish some tens to hundreds of milliseconds
+before a read sees it.
+
+### Watch
+
+```python
+async with config.watch("app.yaml") as values:
+    async for item in values:
+        if item is None:
+            print("removed")
+        else:
+            reload(item.content)
+```
+
+The iterator yields the current value first, then the latest value after each
+change. To follow several configurations, open each watch in a task of its
+own, such as in an `asyncio.TaskGroup`.
+
+### Fuzzy watch
+
+Follow which configurations match a pattern, such as `prefix*`, `*suffix` or
+`*infix*`. It needs Nacos 3.
+
+```python
+async with config.fuzzy_watch("app-*", group_pattern="DEFAULT_GROUP") as events:
+    async for event in events:
+        print(event.kind, event.key.data_id)  # "added" or "removed"
+```
+
+### Encrypt content
+
+A filter changes content on its way to and from the server. It is any object
+with `on_publish` and `on_read`, and the client applies them in order on a
+publish and in reverse order on a read.
+
+```python
+import msgspec
+from cryptography.fernet import Fernet
+
+from asyncnacos.config import ConfigClient, ConfigDraft, ConfigItem
+
+
+class Encrypt:
+    def __init__(self, key: bytes) -> None:
+        self._fernet = Fernet(key)
+
+    def on_publish(self, draft: ConfigDraft) -> ConfigDraft:
+        encrypted = self._fernet.encrypt(draft.content.encode()).decode()
+        return msgspec.structs.replace(draft, content=encrypted)
+
+    def on_read(self, item: ConfigItem) -> ConfigItem:
+        decrypted = self._fernet.decrypt(item.content).decode()
+        return msgspec.structs.replace(item, content=decrypted)
+
+
+config = ConfigClient(servers=["127.0.0.1:8848"], filters=[Encrypt(key)])
+```
+
+## Service discovery
+
+### Register
 
 ```python
 from asyncnacos.naming import Instance, NamingClient
 
 async with NamingClient(servers=["127.0.0.1:8848"]) as naming:
-    # Registered while the block runs, deregistered when it ends.
-    async with naming.register("orders", Instance(ip="10.0.0.5", port=8080)):
-        instance = await naming.select_one("payments")  # weighted random among healthy instances
-
-        async with naming.subscribe("payments") as updates:
-            async for service in updates:
-                print([(i.ip, i.port) for i in service.instances])
+    instance = Instance(ip="10.0.0.5", port=8080, metadata={"version": "1.4"})
+    # Other services can find this instance while serve() runs;
+    # it is deregistered when the block ends, even on an error.
+    async with naming.register("orders", instance):
+        await serve()
 ```
 
-### Distributed locks
+The instance is ephemeral: the client registers it again after a
+reconnection, and the server drops it when the client disconnects. A
+persistent instance stays until you remove it:
 
 ```python
+await naming.register_persistent("orders", instance)
+await naming.deregister_persistent("orders", instance)
+```
+
+### Discover
+
+```python
+instances = await naming.list_instances("payments", healthy_only=True)
+
+# One healthy instance, picked at random by weight.
+instance = await naming.select_one(
+    "payments",
+    clusters=["hangzhou"],
+    where=lambda i: i.metadata.get("version") == "1.4",
+)
+if instance is not None:
+    url = f"http://{instance.ip}:{instance.port}"
+
+page = await naming.list_services(page=1, size=100)
+print(page.total, page.items)
+```
+
+Each call asks the server, unless a `subscribe` block follows the service.
+
+### Subscribe
+
+```python
+async with naming.subscribe("payments") as updates:
+    async for service in updates:
+        print([(i.ip, i.port) for i in service.instances])
+```
+
+The iterator yields the current instances first, then the new list after each
+change. While a `subscribe` block follows a service, `list_instances` and
+`select_one` read what it holds without asking the server, which suits a hot
+path. `naming.fuzzy_watch("orders-*")` follows which services match a
+pattern, as for configuration.
+
+## Distributed locks
+
+Locks need Nacos 3.3.
+
+```python
+from asyncnacos import LockLostError
 from asyncnacos.lock import LockClient
 
 async with LockClient(servers=["127.0.0.1:8848"]) as locks:
-    async with locks.lock("daily-report"):
-        await build_report()  # renewed while it runs; cancelled if the lock is lost
+    # Waits while another owner holds the lock.
+    async with locks.lock("daily-report", ttl=30):
+        await build_report()
+
+    # Does not wait: the lease is None if the lock is taken.
+    async with locks.try_lock("daily-report") as lease:
+        if lease is None:
+            print("another worker is on it")
+        else:
+            await build_report()
 ```
 
-### Blocking code
+While the block runs, the client renews the lock. If the lock is lost, as when
+the connection drops, the body is cancelled at its next `await` and the block
+raises `LockLostError`. Nacos gives no fencing token, so writes that two
+holders must never both make need a version check of their own.
+
+## Local snapshots and failover
 
 ```python
-from asyncnacos.sync import SyncConfigClient
+from asyncnacos import FileStorage
+
+config = ConfigClient(servers=["127.0.0.1:8848"], storage=FileStorage("/var/lib/app/nacos"))
+```
+
+With storage, the client saves what it reads under `snapshot/` and returns it
+when no server answers. Files that an operator writes under `failover/` take
+precedence over the server, such as
+`failover/public/config/DEFAULT_GROUP/app.yaml` for a configuration or
+`failover/public/naming/DEFAULT_GROUP/orders.json` for a service. Pass your
+own `Storage` to keep the data elsewhere.
+
+## Errors
+
+Invalid arguments raise `ValueError` when you call. Calling a client outside
+its block raises `RuntimeError`. Everything else derives from `NacosError`:
+
+| Exception          | Raised when                                                     |
+| ------------------ | --------------------------------------------------------------- |
+| `UnavailableError` | No server answered within the timeout.                          |
+| `AuthError`        | Login failed, or the server refused the credentials or access.  |
+| `ServerError`      | The server answered a request with another failure.             |
+| `ConflictError`    | A compare-and-swap publish found other content.                 |
+| `LockLostError`    | A lock was lost while its block ran; a `ConflictError`.         |
+| `UnsupportedError` | The server lacks a feature, such as fuzzy watch on Nacos 2.     |
+| `ProtocolError`    | The server sent a message the client cannot decode.             |
+
+asyncnacos logs through the `asyncnacos` logger of the `logging` module and
+adds no handlers of its own.
+
+## Blocking API
+
+`asyncnacos.sync` has the same clients for code without an event loop. They
+take the same arguments, use `with` instead of `async with`, and return plain
+iterators.
+
+```python
+from asyncnacos.sync import SyncConfigClient, SyncLockClient, SyncNamingClient
 
 with SyncConfigClient(servers=["127.0.0.1:8848"]) as config:
     item = config.get("app.yaml")
-```
+    with config.watch("app.yaml") as values:
+        for item in values:
+            reload(item.content)
 
-The docstrings of `ConfigClient`, `NamingClient`, `LockClient` and
-`asyncnacos.ClientArgs` describe every option: namespaces, TLS, access keys, address
-servers, local snapshots and failover files.
+with SyncLockClient(servers=["127.0.0.1:8848"]) as locks:
+    with locks.lock("daily-report", timeout=10):
+        build_report()
+```
 
 ## Contributing
 
