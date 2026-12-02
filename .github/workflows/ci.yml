@@ -1,0 +1,125 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUFF_OUTPUT_FORMAT: github
+
+jobs:
+  unit:
+    name: Python ${{ matrix.python-version }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        include:
+          # One interpreter on each additional OS catches platform-specific
+          # behavior, such as local file paths, without multiplying the matrix.
+          - os: windows-latest
+            python-version: "3.13"
+          - os: macos-latest
+            python-version: "3.13"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: uv run --locked --no-dev --group test pytest -m "not nacos"
+
+  lowest:
+    name: Lowest dependencies on Python 3.11
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.11"
+      # The lower bounds in pyproject.toml must hold, not only the locked versions.
+      - run: uv run --resolution lowest-direct --no-dev --group test pytest -m "not nacos"
+
+  integration:
+    name: Python ${{ matrix.python-version }}, Nacos ${{ matrix.nacos }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # 2.x: the oldest supported release and the newest. 3.x: the newest patch of each minor line.
+        include:
+          - { python-version: "3.11", nacos: v2.3.2, service: nacos2 }
+          - { python-version: "3.14", nacos: v2.5.5, service: nacos2 }
+          - { python-version: "3.11", nacos: v3.0.3, service: nacos3 }
+          - { python-version: "3.12", nacos: v3.1.2, service: nacos3 }
+          - { python-version: "3.13", nacos: v3.2.4, service: nacos3 }
+          - { python-version: "3.14", nacos: v3.3.1, service: nacos3 }
+    env:
+      NACOS2_TAG: ${{ matrix.nacos }}
+      NACOS3_TAG: ${{ matrix.nacos }}
+      ASYNCNACOS_TEST_NACOS: 127.0.0.1:8848
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: docker compose -f tests/integration/compose.yaml up -d --wait ${{ matrix.service }}
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: uv run --locked --no-dev --group test pytest -m nacos
+
+  quality:
+    name: Lint, types, coverage and package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Codecov uses OIDC, so no long-lived upload token is stored.
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      # Sync once; the following tools reuse the exact environment.
+      - run: uv sync --locked
+      - run: uv run --no-sync ruff check .
+      - run: uv run --no-sync ruff format --check .
+      - run: uv run --no-sync ty check
+      - run: uv run --no-sync pytest -m "not nacos" --cov=asyncnacos --cov-branch --cov-report=term-missing --cov-report=xml
+      - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
+        with:
+          disable_search: true
+          # Tests and the coverage floor already gate this job; an upload
+          # outage should not block the project CI.
+          fail_ci_if_error: false
+          files: coverage.xml
+          use_oidc: true
+      - name: Build sdist and rebuild its wheel
+        run: |
+          uv build --sdist
+          uv build --wheel dist/*.tar.gz
+      - name: Smoke-test the installed wheel
+        run: |
+          uv venv "$RUNNER_TEMP/asyncnacos-wheel-test"
+          uv pip install --python "$RUNNER_TEMP/asyncnacos-wheel-test/bin/python" dist/*.whl
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/asyncnacos-wheel-test/bin/python" -c \
+            "import asyncnacos; from importlib.metadata import version; assert asyncnacos.__version__ == version('asyncnacos'); import asyncnacos.config, asyncnacos.naming, asyncnacos.lock, asyncnacos.sync"

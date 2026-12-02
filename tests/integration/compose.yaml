@@ -1,0 +1,51 @@
+# The Nacos servers of the integration tests. Start one at a time; both bind
+# the host ports NACOS_PORT and NACOS_GRPC_PORT:
+#
+#   docker compose -f tests/integration/compose.yaml up -d --wait nacos3
+#   ASYNCNACOS_TEST_NACOS=127.0.0.1:8848 uv run --locked pytest -m nacos
+#   docker compose -f tests/integration/compose.yaml down -v
+#
+# A client reaches gRPC at the HTTP port plus 1000, so NACOS_GRPC_PORT keeps
+# that offset. The 3.x server enables authentication and has no admin password
+# until POST /nacos/v3/auth/user/admin sets one; the test fixtures do that.
+
+name: asyncnacos-test
+
+services:
+  nacos2:
+    image: nacos/nacos-server:${NACOS2_TAG:-v2.5.5}
+    environment:
+      MODE: standalone
+      JVM_XMS: 512m
+      JVM_XMX: 512m
+      JVM_XMN: 256m
+    ports:
+      - 127.0.0.1:${NACOS_PORT:-8848}:8848
+      - 127.0.0.1:${NACOS_GRPC_PORT:-9848}:9848
+    healthcheck:
+      test: [CMD-SHELL, curl -fs http://localhost:8848/nacos/v1/console/health/readiness && nc -z localhost 9848]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  nacos3:
+    image: nacos/nacos-server:${NACOS3_TAG:-v3.3.1}
+    environment:
+      MODE: standalone
+      JVM_XMS: 512m
+      JVM_XMX: 512m
+      JVM_XMN: 256m
+      NACOS_AUTH_ENABLE: "true"
+      # Test-only secrets: a Base64 key of at least 32 bytes and the server identity pair.
+      NACOS_AUTH_TOKEN: YXN5bmNuYWNvcy10ZXN0LXRva2VuLWtleS0zMi1ieXRlcy1sb25n
+      NACOS_AUTH_IDENTITY_KEY: asyncnacos-test
+      NACOS_AUTH_IDENTITY_VALUE: asyncnacos-test
+    ports:
+      - 127.0.0.1:${NACOS_PORT:-8848}:8848
+      - 127.0.0.1:${NACOS_GRPC_PORT:-9848}:9848
+    healthcheck:
+      # The 3.x image has no nc, so bash opens the gRPC port itself.
+      test: [CMD-SHELL, "curl -fs http://localhost:8848/nacos/v3/admin/core/state/readiness && bash -c 'exec 3<>/dev/tcp/localhost/9848'"]
+      interval: 2s
+      timeout: 5s
+      retries: 60

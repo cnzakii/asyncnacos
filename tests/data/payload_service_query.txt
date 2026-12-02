@@ -1,0 +1,12 @@
+payload_service_query.bin is one serialized Payload:
+
+  Metadata(type="ServiceQueryRequest", clientIp="10.0.0.1", headers={"accessToken": "tok"})
+  Any(value=b'{"requestId":"7","namespace":"public","serviceName":"orders","groupName":"DEFAULT_GROUP"}')
+
+It was produced once with the official, unpackaged nacos_grpc_service.proto of alibaba/nacos@3.3.1
+(api/src/main/proto/nacos_grpc_service.proto), compiled by grpcio-tools==1.66.2 into a module of its own and
+serialized with SerializeToString(deterministic=True). The body is typed by hand: no Java client produced it.
+
+On 2026-11-29 the module generated from src/asyncnacos/protocol/_proto/payload.proto, which only adds
+`package asyncnacos.protocol`, produced the same bytes for this Payload and for the Payloads with no headers and
+with several headers that were compared at the time.

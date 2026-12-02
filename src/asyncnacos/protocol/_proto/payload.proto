@@ -1,0 +1,21 @@
+// The envelope of every Nacos gRPC message, from nacos_grpc_service.proto of
+// alibaba/nacos. The package is added so that these types never collide with
+// another copy of that file, which declares none; a message package does not
+// appear in the encoded bytes.
+
+syntax = "proto3";
+
+package asyncnacos.protocol;
+
+import "google/protobuf/any.proto";
+
+message Metadata {
+  string type = 3;
+  string clientIp = 8;
+  map<string, string> headers = 7;
+}
+
+message Payload {
+  Metadata metadata = 2;
+  google.protobuf.Any body = 3;
+}

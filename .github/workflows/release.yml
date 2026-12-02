@@ -1,0 +1,123 @@
+name: Release
+
+on:
+  # Build the distributions when a change could break them, before a tag finds
+  # out; release pull requests change the version, so they build them too.
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - ".github/scripts/release_notes.py"
+      - "pyproject.toml"
+      - "src/asyncnacos/__init__.py"
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  validate:
+    name: Validate the tag
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Match the tag to the package version on main
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' src/asyncnacos/__init__.py)"
+          grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' <<< "$version"
+          test "$RELEASE_TAG" = "v$version"
+          python3 .github/scripts/release_notes.py "$version" > /dev/null
+          git merge-base --is-ancestor HEAD origin/main
+
+  build:
+    name: Distributions
+    needs: validate
+    # validate is skipped on pull requests.
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+      - run: python3 .github/scripts/release_notes.py --self-test
+      - name: Build the sdist and its wheel
+        run: |
+          uv build --sdist
+          uv build --wheel dist/*.tar.gz
+      - name: Smoke-test the wheel
+        run: |
+          uv venv "$RUNNER_TEMP/asyncnacos-release-test"
+          uv pip install --python "$RUNNER_TEMP/asyncnacos-release-test/bin/python" dist/*.whl
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/asyncnacos-release-test/bin/python" -c \
+            "import asyncnacos; from importlib.metadata import version; assert asyncnacos.__version__ == version('asyncnacos'); import asyncnacos.config, asyncnacos.naming, asyncnacos.lock, asyncnacos.sync"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: distributions
+          path: |
+            dist/*.tar.gz
+            dist/*.whl
+          if-no-files-found: error
+
+  publish-pypi:
+    name: Publish to PyPI
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: release
+      url: https://pypi.org/p/asyncnacos
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: distributions
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/
+
+  github-release:
+    name: Publish GitHub release
+    if: github.event_name == 'push'
+    needs: publish-pypi
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # The version's CHANGELOG section opens the notes; GitHub appends the
+      # generated list of pull requests and their authors.
+      - name: Write the notes from the changelog
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python3 .github/scripts/release_notes.py "${RELEASE_TAG#v}" > notes.md
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" \
+            --notes-file notes.md --generate-notes

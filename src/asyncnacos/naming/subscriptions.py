@@ -1,0 +1,306 @@
+"""Subscriptions, the services that subscriptions follow, and the reads and filters of service instances."""
+
+import logging
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from contextlib import aclosing, asynccontextmanager
+from functools import partial
+from typing import NoReturn
+
+import msgspec
+
+from asyncnacos.core.failover import Followed, close_all, follow_failover
+from asyncnacos.core.local import LocalData
+from asyncnacos.core.shared import SharedEntries
+from asyncnacos.protocol import Resource
+from asyncnacos.protocol.messages import naming as wire
+from asyncnacos.storage.base import StorageKey
+from asyncnacos.transport.rpc import Rpc, Session
+from asyncnacos.utils.backoff import Backoff
+from asyncnacos.utils.latest import Latest
+
+from .models import (
+    DEFAULT_CLUSTER,
+    DEFAULT_GROUP,
+    InstancePredicate,
+    ServiceInfo,
+    ServiceInstance,
+    ServiceKey,
+    is_available,
+)
+
+__all__ = ["Subscriptions", "failover_info", "local_key", "query", "select"]
+
+_logger = logging.getLogger(__name__)
+
+_GROUPED = "@@"
+
+
+def local_key(namespace: str, key: ServiceKey) -> StorageKey:
+    """Return the key that the local copies of a service are kept under."""
+    return StorageKey(module="naming", namespace=namespace, group=key.group, name=key.service)
+
+
+def failover_info(key: StorageKey, data: bytes) -> ServiceInfo | None:
+    """Return the service that failover data holds, a JSON array of instances, or None when it holds none.
+
+    Each instance needs `ip` and `port`; the other fields of ServiceInstance are optional, and the service and
+    group come from the key.
+    """
+    try:
+        instances = msgspec.json.decode(data, type=tuple[ServiceInstance, ...])
+    except msgspec.DecodeError as exc:
+        _logger.warning("The failover data of %s is not a JSON array of instances; ignoring it: %s", key, exc)
+        return None
+    instances = tuple(msgspec.structs.replace(each, service=key.name, group=key.group) for each in instances)
+    return ServiceInfo(service=key.name, group=key.group, instances=instances)
+
+
+def service_info(key: ServiceKey, info: wire.ServiceInfo | None) -> ServiceInfo:
+    """Return a service as the server sent it, with every instance named after `key`."""
+    if info is None:
+        return ServiceInfo(service=key.service, group=key.group)
+
+    instances = tuple(
+        ServiceInstance(
+            ip=host.ip or "",
+            port=host.port,
+            weight=host.weight,
+            healthy=host.healthy,
+            enabled=host.enabled,
+            ephemeral=host.ephemeral,
+            cluster=host.cluster_name or DEFAULT_CLUSTER,
+            service=key.service,
+            group=key.group,
+            instance_id=host.instance_id or "",
+            metadata=host.metadata,
+        )
+        for host in info.hosts
+    )
+    return ServiceInfo(
+        service=key.service,
+        group=key.group,
+        clusters=tuple(cluster for cluster in (info.clusters or "").split(",") if cluster),
+        instances=instances,
+        checksum=info.checksum,
+        last_ref_time=info.last_ref_time,
+        reach_protection_threshold=info.reach_protection_threshold,
+    )
+
+
+def select(
+    info: ServiceInfo, clusters: Sequence[str], *, where: InstancePredicate | None = None, healthy_only: bool = False
+) -> ServiceInfo:
+    """Return `info` with only the instances of `clusters`, all when empty, that `where` and the health keep.
+
+    With `healthy_only`, only the healthy, enabled instances of a positive weight are kept.
+    """
+    instances = tuple(
+        instance
+        for instance in info.instances
+        if (not clusters or instance.cluster in clusters)
+        and (not healthy_only or is_available(instance))
+        and (where is None or where(instance))
+    )
+    return msgspec.structs.replace(info, clusters=tuple(clusters), instances=instances)
+
+
+async def query(rpc: Rpc, namespace: str, key: ServiceKey) -> ServiceInfo:
+    """Read every instance of a service from the server, without the `last_ref_time` of the answer.
+
+    Raises:
+        UnavailableError: No server answered.
+        AuthError: The server refused the permission.
+        ServerError: The server answered with another failure.
+    """
+    request = wire.ServiceQueryRequest(namespace=namespace, service_name=key.service, group_name=key.group, cluster="")
+    response = await rpc.request(request, resource=_resource(namespace, key))
+    # The server stamps each answer with the time of the query, which would make every answer a new snapshot.
+    return msgspec.structs.replace(service_info(key, response.service_info), last_ref_time=0)
+
+
+def _resource(namespace: str, key: ServiceKey) -> Resource:
+    return Resource(module="naming", namespace=namespace, group=key.group, name=key.service)
+
+
+def _pushed_key(request: wire.NotifySubscriberRequest) -> ServiceKey | None:
+    info = request.service_info
+    if info is None:
+        return None
+
+    name = info.name or request.service_name or ""
+    group = info.group_name or request.group_name or ""
+    if _GROUPED in name:
+        prefix, name = name.split(_GROUPED, 1)
+        group = group or prefix
+    return ServiceKey(service=name, group=group or DEFAULT_GROUP) if name else None
+
+
+class _Subscribed(Followed[ServiceInfo]):
+    """One followed service, whose value the server and the failover data give, with a snapshot standing in."""
+
+    def apply(self, info: ServiceInfo) -> ServiceInfo:
+        """Take a value of the server unless it is older than the one held, and return the value held after."""
+        server = self.server
+        if server is not None and info.last_ref_time < server.last_ref_time:
+            return server
+        self.take(info)
+        return info
+
+
+class _Subscribing:
+    """The EntryLifecycle of the followed services: subscribed on the server from the first subscription to the last."""
+
+    def __init__(self, rpc: Rpc, local: LocalData[ServiceInfo], *, namespace: str) -> None:
+        self._rpc = rpc
+        self._local = local
+        self._namespace = namespace
+
+    def create(self, key: ServiceKey) -> _Subscribed:
+        return _Subscribed(ServiceInfo(service=key.service, group=key.group))
+
+    async def open(self, key: ServiceKey, value: _Subscribed) -> None:
+        stored = local_key(self._namespace, key)
+        value.failover = await self._local.failover(stored)
+        if value.failover is None:
+            info = await self._local.fetch(stored, partial(self._subscribe, key, value))
+            if not value.known:
+                value.stand_in = info
+        value.publish()
+
+    async def close(self, key: ServiceKey, value: _Subscribed) -> None:
+        await self._request(key, subscribe=False)
+
+    async def sync(self, session: Session, key: ServiceKey, value: _Subscribed | None) -> None:
+        """Subscribe to a followed service again, taking its value, or unsubscribe from it once unfollowed."""
+        if value is None:
+            await self._request(key, subscribe=False)
+        else:
+            self._local.remember(local_key(self._namespace, key), await self._subscribe(key, value))
+
+    async def _subscribe(self, key: ServiceKey, value: _Subscribed) -> ServiceInfo:
+        response = await self._request(key, subscribe=True)
+        return value.apply(service_info(key, response.service_info))
+
+    async def _request(self, key: ServiceKey, *, subscribe: bool) -> wire.SubscribeServiceResponse:
+        request = wire.SubscribeServiceRequest(
+            namespace=self._namespace,
+            service_name=key.service,
+            group_name=key.group,
+            subscribe=subscribe,
+            clusters="",
+        )
+        return await self._rpc.request(request, resource=_resource(self._namespace, key))
+
+
+class Subscriptions:
+    """The followed services of a client.
+
+    Subscriptions of one service share one subscription on the server, whatever clusters they select, which the
+    first of them makes and the last ends, and which is made again on each new session, one service at a time,
+    so that one the server refuses keeps no other from it. Its value comes from the subscription response and
+    the pushes of the server; a value older than the one held is dropped. The failover data of every followed
+    service is read again every `failover_interval` seconds and wins over the server while it exists; once it is
+    deleted, the subscriptions go back to the server value, or keep the failover value until the server has sent
+    one. When the server cannot be reached on subscribing, the snapshot stands in until it can.
+    """
+
+    def __init__(
+        self,
+        rpc: Rpc,
+        local: LocalData[ServiceInfo],
+        *,
+        namespace: str,
+        backoff: Backoff,
+        timeout: float,
+        failover_interval: float = 5.0,
+    ) -> None:
+        """Prepare to subscribe; nothing is sent until a subscription starts.
+
+        Args:
+            rpc: The transport.
+            local: The failover and snapshot data of the services.
+            namespace: The namespace of the requests, `public` for the public one.
+            backoff: The delays between failed subscriptions in the background.
+            timeout: Seconds that the end of the last subscription of a service waits for the unsubscription.
+            failover_interval: Seconds between reads of the failover data of the followed services.
+        """
+        self._rpc = rpc
+        self._local = local
+        self._namespace = namespace
+        self._failover_interval = failover_interval
+        self._shared = SharedEntries(
+            _Subscribing(rpc, local, namespace=namespace),
+            action="subscribe to the followed services",
+            backoff=backoff,
+            resync=None,
+            timeout=timeout,
+        )
+
+    @property
+    def keys(self) -> list[ServiceKey]:
+        """The followed services, sorted."""
+        return sorted(self._shared)
+
+    @asynccontextmanager
+    async def subscribe(
+        self, key: ServiceKey, clusters: Sequence[str], where: InstancePredicate | None
+    ) -> AsyncGenerator[AsyncIterator[ServiceInfo]]:
+        """Follow `key` while the block runs; see `NamingClient.subscribe`."""
+        async with self._shared.join(key) as subscribed, aclosing(_follow(subscribed.values, clusters, where)) as infos:
+            if not subscribed.known:
+                self._shared.mark(key)
+            yield infos
+
+    async def read(self, key: ServiceKey) -> ServiceInfo:
+        """Return every instance of a service: the value of a followed one, else as `LocalData.read` reads it.
+
+        Raises:
+            UnavailableError: No server answered and the service has no snapshot.
+            AuthError: The server refused the permission.
+            ServerError: The server answered with another failure.
+        """
+        subscribed = self._shared.get(key)
+        if subscribed is not None and subscribed.shown is not None:
+            return subscribed.shown
+        fetch = partial(query, self._rpc, self._namespace, key)
+        return await self._local.read(local_key(self._namespace, key), fetch)
+
+    def pushed(self, request: wire.NotifySubscriberRequest) -> None:
+        """Take the value of a followed service that the server pushed; never waits."""
+        key = _pushed_key(request)
+        subscribed = None if key is None else self._shared.get(key)
+        if key is None or subscribed is None:
+            return
+
+        held = subscribed.apply(service_info(key, request.service_info))
+        self._local.remember(local_key(self._namespace, key), held)
+
+    async def serve(self, session: Session) -> NoReturn:
+        """Subscribe to the followed services on `session` until cancelled."""
+        return await self._shared.serve(session)
+
+    async def follow_failover(self) -> NoReturn:
+        """Read the failover data of the followed services every `failover_interval` seconds until cancelled."""
+        await follow_failover(
+            self._local,
+            self._shared,
+            partial(local_key, self._namespace),
+            interval=self._failover_interval,
+            action="read the failover data of the followed services",
+        )
+
+    def close(self) -> None:
+        """End the iteration of every subscription, as the client closes."""
+        close_all(self._shared.values())
+
+
+async def _follow(
+    values: Latest[ServiceInfo], clusters: Sequence[str], where: InstancePredicate | None
+) -> AsyncGenerator[ServiceInfo]:
+    last: ServiceInfo | None = None
+    async with aclosing(aiter(values)) as infos:
+        async for info in infos:
+            selected = select(info, clusters, where=where)
+            if last is None or selected.instances != last.instances:
+                last = selected
+                yield selected

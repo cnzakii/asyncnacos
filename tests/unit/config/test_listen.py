@@ -1,0 +1,400 @@
+from collections.abc import AsyncGenerator
+from contextlib import AsyncExitStack, asynccontextmanager
+
+import anyio
+import pytest
+from support.fake_config import FakeConfigServer, md5
+from support.fake_rpc import FakeRpc
+from support.helpers import FAST, unanswered
+from support.memory_storage import MemoryStorage
+from support.tasks import library_tasks, wait_all_tasks_blocked
+
+from asyncnacos.config.listen import Watches, failover_item, local_key
+from asyncnacos.config.models import ConfigItem, ConfigKey
+from asyncnacos.core.local import LocalData
+from asyncnacos.core.sessions import each_session
+from asyncnacos.exceptions import AuthError, ServerError
+from asyncnacos.protocol import Response
+from asyncnacos.protocol.messages.config import (
+    ConfigBatchListenRequest,
+    ConfigChangeBatchListenResponse,
+    ConfigContext,
+    ConfigListenContext,
+    ConfigQueryRequest,
+)
+
+pytestmark = pytest.mark.anyio
+
+_KEY = ConfigKey(data_id="d", group="g")
+
+
+@asynccontextmanager
+async def _watching(fake: FakeRpc, storage: MemoryStorage | None = None, **options: float) -> AsyncGenerator[Watches]:
+    async with (
+        fake.open(unanswered) as rpc,
+        LocalData[ConfigItem | None](storage, type=ConfigItem | None, failover=failover_item) as local,
+        anyio.create_task_group() as task_group,
+    ):
+        watches = Watches(rpc, local, namespace="ns", filters=(), backoff=FAST, timeout=1.0, **options)
+        task_group.start_soon(each_session, rpc, watches.serve)
+        task_group.start_soon(watches.follow_failover)
+        await wait_all_tasks_blocked()
+        yield watches
+        watches.close()
+        task_group.cancel_scope.cancel()
+
+
+def _item(content: str, *, data_id: str = "d") -> ConfigItem:
+    return ConfigItem(data_id=data_id, group="g", content=content, md5=md5(content), type="yaml")
+
+
+def _listens(fake: FakeRpc, session: str) -> list[tuple[bool, list[str]]]:
+    return [
+        (item.message.listen, [context.data_id or "" for context in item.message.config_listen_contexts])
+        for item in fake.sent
+        if isinstance(item.message, ConfigBatchListenRequest) and item.session == session
+    ]
+
+
+async def test_a_watch_yields_the_current_value_then_the_value_after_a_change_push() -> None:
+    fake = FakeRpc()
+    server = FakeConfigServer(fake)
+    server.contents[("d", "g")] = "a"
+    fake.connect()
+
+    with anyio.fail_after(5):
+        async with _watching(fake) as watches, watches.watch(_KEY) as values:
+            first = await anext(values)
+            await fake.requested(ConfigBatchListenRequest)
+            server.contents[("d", "g")] = "b"
+            watches.changed(_KEY)
+            second = await anext(values)
+
+    assert (first, second) == (_item("a"), _item("b"))
+    assert [item.headers for item in fake.sent if isinstance(item.message, ConfigQueryRequest)] == [
+        {"notify": "false"},
+        {"notify": "true"},
+    ]
+
+
+async def test_a_watch_yields_none_while_the_configuration_is_missing_then_its_value() -> None:
+    fake = FakeRpc()
+    server = FakeConfigServer(fake)
+    fake.connect()
+
+    with anyio.fail_after(5):
+        async with _watching(fake) as watches, watches.watch(_KEY) as values:
+            first = await anext(values)
+            await fake.requested(ConfigBatchListenRequest)
+            server.contents[("d", "g")] = "a"
+            watches.changed(_KEY)
+            second = await anext(values)
+
+    assert (first, second) == (None, _item("a"))
+
+
+async def test_the_listen_sends_the_md5_held_and_a_refresh_saves_the_snapshot() -> None:
+    fake = FakeRpc()
+    server = FakeConfigServer(fake)
+    server.contents[("d", "g")] = "a"
+    storage = MemoryStorage()
+    fake.connect()
+
+    with anyio.fail_after(5):
+        async with _watching(fake, storage) as watches, watches.watch(_KEY) as values:
+            await anext(values)
+            server.contents[("d", "g")] = "b"
+            watches.changed(_KEY)
+            await anext(values)
+            await fake.requested(ConfigBatchListenRequest)
+
+    listen = next(item.message for item in fake.sent if isinstance(item.message, ConfigBatchListenRequest))
+    assert listen.config_listen_contexts == [ConfigListenContext(group="g", md5=md5("a"), data_id="d", tenant="ns")]
+    assert (
+        storage.snapshots[local_key("ns", _KEY)]
+        == b'{"data_id":"d","group":"g","content":"b","md5":"'
+        + md5("b").encode()
+        + b'","type":"yaml","encrypted_data_key":null,"last_modified":null}'
+    )
+
+
+async def test_watches_of_one_key_share_one_read_and_the_last_exit_stops_listening() -> None:
+    fake = FakeRpc()
+    FakeConfigServer(fake)
+    fake.connect()
+
+    with anyio.fail_after(5):
+        async with _watching(fake) as watches:
+            async with watches.watch(_KEY), watches.watch(_KEY):
+                await fake.requested(ConfigBatchListenRequest)
+            reads = len(fake.sent_of(ConfigQueryRequest))
+            listens = _listens(fake, "session-1")
+
+    assert reads == 1
+    assert (listens[0], listens[-1]) == ((True, ["d"]), (False, ["d"]))
+
+
+async def test_a_configuration_the_server_refuses_to_read_keeps_no_other_change_from_the_watches() -> None:
+    fake = FakeRpc()
+    server = FakeConfigServer(fake)
+    keys = [ConfigKey(data_id=f"d{index}", group="g") for index in range(5)]
+    server.contents.update({(key.data_id, "g"): "a" for key in keys})
+    fake.connect()
+
+    with anyio.fail_after(5):
+        async with _watching(fake) as watches, AsyncExitStack() as stack:
+            values = [await stack.enter_async_context(watches.watch(key)) for key in keys]
+            [await anext(each) for each in values]
+            fake.drop()
+            server.contents.update({(key.data_id, "g"): "b" for key in keys})
+            server.refusing[("d2", "g")] = AuthError("permission denied", code=403)
+            fake.connect()
+            changed = [await anext(each) for index, each in enumerate(values) if index != 2]
+
+    assert changed == [_item("b", data_id=key.data_id) for key in keys if key.data_id != "d2"]
+
+
+async def test_a_watch_that_ends_while_a_new_session_replays_it_is_not_left_listening() -> None:
+    fake = FakeRpc()
+    server = FakeConfigServer(fake)
+    fake.connect()
+    leave = anyio.Event()
+
+    async def watch(watches: Watches) -> None:
+        async with watches.watch(_KEY):
+            await leave.wait()
+
+    with anyio.fail_after(5):
+        async with _watching(fake) as watches, anyio.create_task_group() as task_group:
+            task_group.start_soon(watch, watches)
+            await fake.requested(ConfigBatchListenRequest)
+            server.listening = anyio.Event()
+            fake.connect()
+            await fake.requested(ConfigBatchListenRequest, 2)
+            leave.set()
+            await wait_all_tasks_blocked()
+            server.listening.set()
+            await fake.requested(ConfigBatchListenRequest, 3)
+
+    assert _listens(fake, "session-2") == [(True, ["d"]), (False, ["d"])]
+
+
+async def test_a_watch_whose_first_session_closed_at_once_is_listened_to_on_the_next() -> None:
+    fake = FakeRpc()
+    server = FakeConfigServer(fake)
+    server.listening = anyio.Event()
+    fake.connect()
+
+    with anyio.fail_after(5):
+        async with _watching(fake) as watches, watches.watch(_KEY):
+            await fake.requested(ConfigBatchListenRequest)
+            fake.drop()
+            server.listening.set()
+            fake.connect()
+            await fake.requested(ConfigBatchListenRequest, 2)
+
+    assert _listens(fake, "session-2")[0] == (True, ["d"])
+
+
+async def test_a_cancelled_watch_is_unlistened_in_the_background() -> None:
+    fake = FakeRpc()
+    FakeConfigServer(fake)
+    fake.connect()
+
+    with anyio.fail_after(5):
+        async with _watching(fake) as watches:
+            with anyio.CancelScope() as scope:
+                async with watches.watch(_KEY):
+                    await fake.requested(ConfigBatchListenRequest)
+                    scope.cancel()
+                    await anyio.sleep_forever()
+            await fake.requested(ConfigBatchListenRequest, 2)
+
+    assert _listens(fake, "session-1") == [(True, ["d"]), (False, ["d"])]
+
+
+async def test_a_failed_unlisten_does_not_raise_and_is_retried_in_the_background() -> None:
+    fake = FakeRpc()
+    FakeConfigServer(fake)
+    failures = [ServerError("busy", code=500)]
+
+    def listen(request: ConfigBatchListenRequest) -> Response | ServerError:
+        if not request.listen and failures:
+            return failures.pop()
+        return ConfigChangeBatchListenResponse()
+
+    fake.connect()
+
+    with anyio.fail_after(5):
+        async with _watching(fake) as watches:
+            async with watches.watch(_KEY):
+                await fake.requested(ConfigBatchListenRequest)
+                fake.answer(ConfigBatchListenRequest, listen)
+            await fake.requested(ConfigBatchListenRequest, 3)
+
+    assert _listens(fake, "session-1") == [(True, ["d"]), (False, ["d"]), (False, ["d"])]
+
+
+async def test_every_watched_key_is_listened_to_again_after_the_resync_interval() -> None:
+    fake = FakeRpc()
+    FakeConfigServer(fake)
+    fake.connect()
+
+    with anyio.fail_after(5):
+        async with _watching(fake, resync=0.05) as watches, watches.watch(_KEY):
+            await fake.requested(ConfigBatchListenRequest, 3)
+
+    assert _listens(fake, "session-1")[:3] == [(True, ["d"])] * 3
+
+
+async def test_3001_watched_keys_are_listened_to_in_batches_of_3000() -> None:
+    fake = FakeRpc()
+    FakeConfigServer(fake)
+    storage = MemoryStorage()
+    keys = [ConfigKey(data_id=f"d{index}", group="g") for index in range(3001)]
+    storage.failover.update({local_key("ns", key): b"local" for key in keys})
+
+    with anyio.fail_after(20):
+        async with _watching(fake, storage) as watches, AsyncExitStack() as stack:
+            for key in keys:
+                await stack.enter_async_context(watches.watch(key))
+            fake.connect()
+            await fake.requested(ConfigBatchListenRequest, 2)
+            sizes = [len(contexts) for _, contexts in _listens(fake, "session-1")]
+            stack.pop_all()
+
+    assert sorted(sizes) == [1, 3000]
+
+
+async def test_a_failover_edit_reaches_the_watches_in_the_next_round() -> None:
+    fake = FakeRpc()
+    server = FakeConfigServer(fake)
+    server.contents[("d", "g")] = "server"
+    storage = MemoryStorage()
+    fake.connect()
+
+    with anyio.fail_after(5):
+        async with _watching(fake, storage, failover_interval=0.01) as watches, watches.watch(_KEY) as values:
+            first = await anext(values)
+            storage.failover[local_key("ns", _KEY)] = b"local"
+            second = await anext(values)
+            del storage.failover[local_key("ns", _KEY)]
+            third = await anext(values)
+
+    local = ConfigItem(data_id="d", group="g", content="local", md5=md5("local"))
+    assert (first, second, third) == (_item("server"), local, _item("server"))
+
+
+async def test_a_watch_that_starts_on_failover_data_keeps_it_when_the_server_value_arrives() -> None:
+    fake = FakeRpc()
+    server = FakeConfigServer(fake)
+    server.contents[("d", "g")] = "server"
+    storage = MemoryStorage()
+    storage.failover[local_key("ns", _KEY)] = b"local"
+    fake.connect()
+
+    with anyio.fail_after(5):
+        async with _watching(fake, storage, failover_interval=60) as watches, watches.watch(_KEY) as values:
+            first = await anext(values)
+            await fake.requested(ConfigQueryRequest)
+            await wait_all_tasks_blocked()
+            async with watches.watch(_KEY) as again:
+                current = await anext(again)
+
+    local = ConfigItem(data_id="d", group="g", content="local", md5=md5("local"))
+    assert (first, current) == (local, local)
+
+
+@pytest.mark.parametrize("content", ["server", None], ids=["stored", "missing"])
+async def test_deleting_failover_data_before_the_server_answered_keeps_it_until_the_server_does(
+    content: str | None,
+) -> None:
+    fake = FakeRpc()
+    server = FakeConfigServer(fake)
+    if content is not None:
+        server.contents[("d", "g")] = content
+    storage = MemoryStorage()
+    storage.failover[local_key("ns", _KEY)] = b"local"
+
+    with anyio.fail_after(5):
+        async with _watching(fake, storage, failover_interval=0.01) as watches, watches.watch(_KEY) as values:
+            first = await anext(values)
+            del storage.failover[local_key("ns", _KEY)]
+            # Several rounds of failover reads see the data gone while no server answers.
+            await anyio.sleep(0.1)
+            fake.connect()
+            second = await anext(values)
+
+    local = ConfigItem(data_id="d", group="g", content="local", md5=md5("local"))
+    assert (first, second) == (local, None if content is None else _item("server"))
+
+
+async def test_a_slow_reader_skips_to_the_latest_value() -> None:
+    fake = FakeRpc()
+    server = FakeConfigServer(fake)
+    server.contents[("d", "g")] = "a"
+    fake.connect()
+
+    with anyio.fail_after(5):
+        async with _watching(fake) as watches, watches.watch(_KEY) as values:
+            await anext(values)
+            for count, content in enumerate(["b", "c"], start=2):
+                server.contents[("d", "g")] = content
+                watches.changed(_KEY)
+                await fake.requested(ConfigQueryRequest, count)
+            latest = await anext(values)
+
+    assert latest == _item("c")
+
+
+async def test_closing_ends_every_watch_and_leaves_no_task() -> None:
+    fake = FakeRpc()
+    FakeConfigServer(fake)
+    fake.connect()
+
+    with anyio.fail_after(5):
+        async with _watching(fake) as watches, watches.watch(_KEY) as values:
+            await anext(values)
+            watches.close()
+            rest = [value async for value in values]
+        tasks = library_tasks()
+
+    assert (rest, tasks) == ([], [])
+
+
+async def test_a_change_the_server_lists_or_pushes_for_a_key_that_is_not_watched_is_not_read() -> None:
+    fake = FakeRpc()
+    server = FakeConfigServer(fake)
+    server.contents[("d", "g")] = "a"
+    unwatched = ConfigContext(data_id="other", group="g", tenant="ns")
+    fake.answer(ConfigBatchListenRequest, ConfigChangeBatchListenResponse(changed_configs=[unwatched]))
+    fake.connect()
+
+    with anyio.fail_after(5):
+        async with _watching(fake) as watches, watches.watch(_KEY) as values:
+            await anext(values)
+            watches.changed(ConfigKey(data_id="other", group="g"))
+            await wait_all_tasks_blocked()
+
+    assert [request.data_id for request in fake.sent_of(ConfigQueryRequest)] == ["d"]
+
+
+async def test_a_watch_left_by_an_exception_is_unlistened_by_the_reconciler() -> None:
+    fake = FakeRpc()
+    server = FakeConfigServer(fake)
+    server.contents[("d", "g")] = "a"
+    fake.connect()
+
+    with anyio.fail_after(5):
+        async with _watching(fake) as watches:
+            with pytest.raises(LookupError):
+                await _fail_once_listened(fake, watches)
+            await fake.requested(ConfigBatchListenRequest, 2)
+
+    assert _listens(fake, "session-1") == [(True, ["d"]), (False, ["d"])]
+
+
+async def _fail_once_listened(fake: FakeRpc, watches: Watches) -> None:
+    async with watches.watch(_KEY):
+        await fake.requested(ConfigBatchListenRequest)
+        raise LookupError

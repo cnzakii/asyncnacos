@@ -1,0 +1,204 @@
+import threading
+import time
+from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+from support.fake_nacos import PORT_OFFSET, FakeNacos
+
+from asyncnacos.exceptions import LockLostError, UnavailableError
+from asyncnacos.protocol import Response
+from asyncnacos.protocol.messages.lock import (
+    LockInstance,
+    LockOperation,
+    LockOperationRequest,
+    LockOperationResponse,
+    LockResult,
+)
+from asyncnacos.sync import SyncLease, SyncLockClient
+
+_ACQUIRE, _RELEASE, _RENEW, _CANCEL_WAIT = (
+    LockOperation.ACQUIRE,
+    LockOperation.RELEASE,
+    LockOperation.RENEW,
+    LockOperation.CANCEL_WAIT,
+)
+
+
+class _Locks:
+    """Locks that a FakeNacos grants, queues and releases, recording each operation in `operations`.
+
+    An acquisition of a held lock joins its queue when it may wait; a renewal answers whether the owner holds the
+    lock and sets `lost` when it does not; a cancelled wait sets `cancelled`.
+    """
+
+    def __init__(self, nacos: FakeNacos) -> None:
+        self.holders: dict[str, str] = {}
+        self.queues: dict[str, list[str]] = {}
+        self.operations: list[LockOperation | None] = []
+        self.lost = threading.Event()
+        self.cancelled = threading.Event()
+        nacos.handle(LockOperationRequest, self._operate)
+
+    def _operate(self, request: LockOperationRequest, headers: Mapping[str, str]) -> Response:
+        instance = request.lock_instance or LockInstance()
+        key, owner = instance.key or "", instance.owner or ""
+        self.operations.append(request.lock_operation_enum)
+        match request.lock_operation_enum:
+            case LockOperation.ACQUIRE:
+                return _answer(self._acquire(instance, key, owner))
+            case LockOperation.RENEW:
+                held = self.holders.get(key) == owner
+                if not held:
+                    self.lost.set()
+                return LockOperationResponse(result=held)
+            case LockOperation.RELEASE:
+                released = self.holders.get(key) == owner
+                if released:
+                    del self.holders[key]
+                return _answer(LockResult(success=released))
+            case _:
+                if owner in (queue := self.queues.get(key, [])):
+                    queue.remove(owner)
+                self.cancelled.set()
+                return _answer(LockResult(success=True))
+
+    def _acquire(self, instance: LockInstance, key: str, owner: str) -> LockResult:
+        if key not in self.holders:
+            self.holders[key] = owner
+            return LockResult(success=True, reentrant_count=1)
+        if instance.wait_time <= 0 and not instance.waiter_retry:
+            return LockResult(error_message="Lock is held by another owner")
+        queue = self.queues.setdefault(key, [])
+        if owner not in queue:
+            queue.append(owner)
+        return LockResult(wait_position=queue.index(owner))
+
+
+def _answer(result: LockResult) -> LockOperationResponse:
+    return LockOperationResponse(result=result.success, lock_result=result)
+
+
+def _client(nacos: FakeNacos) -> SyncLockClient:
+    return SyncLockClient(servers=[str(nacos.address)], grpc_port_offset=PORT_OFFSET, timeout=2.0)
+
+
+def _until(condition: Callable[[], bool]) -> None:
+    """Wait until `condition` holds, which another thread makes true, for at most 5 seconds."""
+    deadline = time.monotonic() + 5
+    while not condition():
+        assert time.monotonic() < deadline, "the condition never held"
+        time.sleep(0.01)
+
+
+def _lose(locks: _Locks, lease: SyncLease) -> None:
+    """Give the lock to another owner and wait until the client has seen it at a renewal."""
+    locks.holders["k"] = "other"
+    assert locks.lost.wait(5)
+    _until(lambda: repr(lease) == "SyncLease('k', lost)")
+
+
+def _hold_through_loss(client: SyncLockClient, locks: _Locks, *, then: Callable[[], None]) -> None:
+    with client.lock("k", ttl=0.3) as lease:
+        _lose(locks, lease)
+        then()
+
+
+def test_lock_holds_the_lock_until_it_is_released_in_the_block(nacos: FakeNacos) -> None:
+    locks = _Locks(nacos)
+
+    with _client(nacos) as client, client.lock("k") as lease:
+        holders = dict(locks.holders)
+        lease.release()
+
+    assert (lease.key, list(holders), locks.holders, locks.operations) == ("k", ["k"], {}, [_ACQUIRE, _RELEASE])
+
+
+def test_try_lock_yields_none_while_another_owner_holds_the_lock(nacos: FakeNacos) -> None:
+    locks = _Locks(nacos)
+    locks.holders["k"] = "other"
+
+    with _client(nacos) as client, client.try_lock("k") as lease:
+        pass
+
+    assert (lease, locks.operations) == (None, [_ACQUIRE])
+
+
+def test_losing_the_lease_lets_the_body_run_on_and_the_block_raises_conflict_on_leaving(nacos: FakeNacos) -> None:
+    locks = _Locks(nacos)
+    finished: list[bool] = []
+
+    with _client(nacos) as client, pytest.raises(LockLostError, match="Lock k was lost: the server says"):
+        _hold_through_loss(client, locks, then=lambda: finished.append(True))
+
+    assert (finished, _RELEASE in locks.operations) == ([True], False)
+
+
+def test_an_exception_of_the_body_wins_over_a_lost_lease(nacos: FakeNacos) -> None:
+    locks = _Locks(nacos)
+
+    def fail() -> None:
+        raise LookupError("mine")
+
+    with _client(nacos) as client, pytest.raises(LookupError, match="mine"):
+        _hold_through_loss(client, locks, then=fail)
+
+
+@pytest.mark.parametrize("entry", ["lock", "try_lock"])
+def test_without_renewal_the_lease_is_lost_when_its_ttl_runs_out(nacos: FakeNacos, entry: str) -> None:
+    locks = _Locks(nacos)
+
+    with (
+        _client(nacos) as client,
+        pytest.raises(LockLostError, match="its TTL ran out without renewal"),
+        getattr(client, entry)("k", ttl=0.2, renew=False) as lease,
+    ):
+        _until(lambda: repr(lease) == "SyncLease('k', lost)")
+
+    assert locks.operations == [_ACQUIRE]
+
+
+def test_a_wait_past_the_timeout_raises_timeout_error_and_leaves_the_queue(nacos: FakeNacos) -> None:
+    locks = _Locks(nacos)
+    locks.holders["k"] = "other"
+
+    with _client(nacos) as client:
+        with pytest.raises(TimeoutError), client.lock("k", timeout=0.2):
+            pass
+        assert locks.cancelled.wait(5)
+
+    assert (locks.queues, locks.holders) == ({"k": []}, {"k": "other"})
+    assert locks.operations[0] == _ACQUIRE
+    assert _CANCEL_WAIT in locks.operations
+
+
+def test_the_timeout_is_validated_on_calling(nacos: FakeNacos) -> None:
+    with _client(nacos) as client, pytest.raises(ValueError, match=r"\$\.timeout"):
+        client.lock("k", timeout=0)
+
+
+def test_closing_the_client_makes_a_thread_waiting_for_a_lock_raise_unavailable(nacos: FakeNacos) -> None:
+    locks = _Locks(nacos)
+    locks.holders["k"] = "other"
+
+    def wait(client: SyncLockClient) -> None:
+        with client.lock("k"):
+            pass
+
+    with ThreadPoolExecutor(1) as executor:
+        with _client(nacos) as client:
+            waiting = executor.submit(wait, client)
+            _until(lambda: bool(locks.queues.get("k")))
+        with pytest.raises(UnavailableError, match="closed while waiting for lock k"):
+            waiting.result(timeout=5)
+
+
+def test_is_healthy_runs_a_health_check(nacos: FakeNacos) -> None:
+    with SyncLockClient(servers=[str(nacos.address)], grpc_port_offset=PORT_OFFSET) as client:
+        healthy = client.is_healthy()
+
+    assert (healthy, "HealthCheckRequest" in nacos.received_types()) == (True, True)
+
+
+def test_repr_names_the_async_client() -> None:
+    assert repr(SyncLockClient(servers=["127.0.0.1"], namespace="dev")) == "SyncLockClient(namespace='dev')"

@@ -1,0 +1,13 @@
+# Coverage may drop by up to 1% from the base commit; fail_under in
+# pyproject.toml stays the hard floor.
+coverage:
+  status:
+    project:
+      default:
+        target: auto
+        threshold: 1%
+    # A small patch moves its percentage a lot per line, so its coverage is
+    # reported without failing the check.
+    patch:
+      default:
+        informational: true
