@@ -1,0 +1,126 @@
+"""The seam between the services and the gRPC transport: Rpc, Session, Signer and PushHandler."""
+
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from typing import Any, Protocol, TypeVar
+
+from asyncnacos.exceptions import AuthError, ProtocolError, ServerError
+from asyncnacos.protocol import Request, Resource, Response
+
+__all__ = ["PushHandler", "Rpc", "Session", "Signer", "check_response"]
+
+R = TypeVar("R", bound=Response)
+
+PushHandler = Callable[[Request[Any]], Awaitable[Response | None]]
+"""Answers a request the server pushes; None sends no answer.
+
+It runs while the next push waits, so it only updates memory and never awaits I/O. An exception is logged and
+answered with an error response.
+"""
+
+_NO_RIGHT = 403
+
+
+class Session(Protocol):
+    """One ready connection to a server, from its handshake until it closes."""
+
+    @property
+    def id(self) -> str:
+        """The id the server gave the connection."""
+        ...
+
+    @property
+    def abilities(self) -> Mapping[str, bool]:
+        """The abilities of the server; empty for a server that does not negotiate them."""
+        ...
+
+    async def wait_closed(self) -> None:
+        """Return once the connection has closed, for whatever reason."""
+        ...
+
+
+class Signer(Protocol):
+    """Adds credentials to requests."""
+
+    def headers(self, resource: Resource) -> Mapping[str, str]:
+        """Return the headers of one request on `resource`; their values are never logged."""
+        ...
+
+    def refresh(self) -> None:
+        """Renew the credentials soon, because a server refused them; never waits.
+
+        A signer whose credentials cannot go stale does nothing, and one may ignore calls that come too often.
+        """
+        ...
+
+
+class Rpc(Protocol):
+    """The requests of one service module and the sessions that carry them."""
+
+    async def request(
+        self,
+        message: Request[R],
+        *,
+        resource: Resource,
+        headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+        session: Session | None = None,
+    ) -> R:
+        """Send a request, signed for `resource`, and return its successful response.
+
+        Without `session`, the request waits for a session and is retried on transport failures and on a connection
+        the server no longer knows, which is replaced first, all within the timeout. With `session`, it goes on that
+        session alone and is never retried, so that a successful answer certainly came on it.
+
+        Args:
+            message: The request.
+            resource: What the request acts on, for the signer.
+            headers: Extra headers of the request, such as `notify` of a configuration query; a header of the
+                signer replaces one of the same name.
+            timeout: Seconds for the whole request, retries included; None uses the timeout of the transport.
+            session: The session to send the request on, one that `sessions` yielded; None for any session.
+
+        Returns:
+            The response, of the type the request names.
+
+        Raises:
+            AuthError: The server refused the permission (error code 403).
+            ServerError: The server answered with another failure; `code` holds its error code.
+            UnavailableError: No session answered within the timeout, or the transport is closed. With `session`, also
+                at once when that session closed before the answer or failed in transport, or the server no
+                longer knows it, which closes it.
+            ProtocolError: The server answered with a message of another type.
+        """
+        ...
+
+    def sessions(self) -> AsyncGenerator[Session]:
+        """Iterate over the current session, if any, then each new one, until the transport closes.
+
+        A session that has already closed is skipped. Close the generator, as with `contextlib.aclosing`, when
+        leaving the iteration early.
+        """
+        ...
+
+    async def abilities(self) -> Mapping[str, bool]:
+        """Return the abilities of the server of a session, waiting for one if disconnected.
+
+        Raises:
+            UnavailableError: No session was ready within the timeout of the transport, or the transport is closed.
+        """
+        ...
+
+
+def check_response(message: Request[R], response: Response) -> R:
+    """Return `response` as the answer to `message`, or raise the failure it reports.
+
+    Raises:
+        AuthError: The error code is 403.
+        ServerError: The result code is not 200.
+        ProtocolError: The response is a success of another type than the one `message` names.
+    """
+    if response.error_code == _NO_RIGHT:
+        raise AuthError(response.message or "The server refused the permission", code=response.error_code)
+    if not response.success:
+        raise ServerError(response.message or f"{type(message).__name__} failed", code=response.error_code)
+    if not isinstance(response, message.response_type):
+        raise ProtocolError(f"{type(message).__name__} was answered with a {type(response).__name__}")
+    return response

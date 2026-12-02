@@ -1,0 +1,247 @@
+import uuid
+from typing import Any
+
+import anyio
+import pytest
+from support.nacos_server import NacosServer
+from support.tcp_proxy import TcpProxy
+
+from asyncnacos.auth import PasswordAuth
+from asyncnacos.exceptions import LockLostError, UnsupportedError
+from asyncnacos.lock import LockClient
+from asyncnacos.utils.backoff import Backoff
+
+pytestmark = [pytest.mark.nacos, pytest.mark.anyio]
+
+_FAST = Backoff(initial=0.1, maximum=0.5)
+
+
+@pytest.fixture
+def key(nacos_server: NacosServer) -> str:
+    """A lock no other test uses; locks need Nacos 3.3 or later."""
+    if nacos_server.release < (3, 3):
+        pytest.skip("locks need Nacos 3.3 or later")
+    return f"asyncnacos-{uuid.uuid4().hex[:12]}"
+
+
+def _client(server: NacosServer, credentials: PasswordAuth | None, namespace: str = "", **options: Any) -> LockClient:
+    return LockClient(servers=[str(server.address)], auth=credentials, timeout=10, namespace=namespace, **options)
+
+
+def _through(proxy: TcpProxy, server: NacosServer, credentials: PasswordAuth | None) -> LockClient:
+    """A client whose gRPC connection goes through `proxy`, while its login goes to the server directly."""
+    return _client(server, credentials, grpc_port_offset=proxy.port - server.address.port, backoff=_FAST)
+
+
+async def test_a_held_lock_refuses_other_owners_until_its_block_ends(
+    nacos_server: NacosServer, credentials: PasswordAuth | None, key: str
+) -> None:
+    with anyio.fail_after(20):
+        async with _client(nacos_server, credentials) as first, _client(nacos_server, credentials) as second:
+            async with first.lock(key, ttl=30) as lease, second.try_lock(key) as refused, first.try_lock(key) as again:
+                pass
+            async with second.try_lock(key) as granted:
+                pass
+
+    assert (lease.key, refused, again, granted is not None) == (key, None, None, True)
+
+
+async def test_a_waiting_lock_is_granted_soon_after_the_holder_leaves(
+    nacos_server: NacosServer, credentials: PasswordAuth | None, key: str
+) -> None:
+    acquired = anyio.Event()
+
+    async def wait(client: LockClient) -> None:
+        async with client.lock(key):
+            acquired.set()
+
+    with anyio.fail_after(20):
+        async with (
+            _client(nacos_server, credentials) as first,
+            _client(nacos_server, credentials) as second,
+            anyio.create_task_group() as task_group,
+        ):
+            async with first.lock(key):
+                task_group.start_soon(wait, second)
+                # The waiter has long joined the queue when the holder leaves.
+                await anyio.sleep(1)
+                waited = not acquired.is_set()
+            # The waiter asks again only every 5 seconds, so a grant within 3 comes from the notification.
+            with anyio.fail_after(3):
+                await acquired.wait()
+
+    assert waited
+
+
+async def test_renewal_keeps_a_lock_past_its_ttl(
+    nacos_server: NacosServer, credentials: PasswordAuth | None, key: str
+) -> None:
+    with anyio.fail_after(20):
+        async with (
+            _client(nacos_server, credentials) as first,
+            _client(nacos_server, credentials) as second,
+            first.lock(key, ttl=2),
+        ):
+            await anyio.sleep(4)
+            async with second.try_lock(key) as refused:
+                pass
+
+    assert refused is None
+
+
+async def test_without_renewal_a_lock_held_past_its_ttl_is_lost(
+    nacos_server: NacosServer, credentials: PasswordAuth | None, key: str
+) -> None:
+    with anyio.fail_after(20), pytest.raises(LockLostError, match="its TTL ran out without renewal"):
+        async with _client(nacos_server, credentials) as client, client.lock(key, ttl=2, renew=False):
+            await anyio.sleep_forever()
+
+
+async def test_a_cancelled_holder_frees_the_lock_without_waiting_for_its_ttl(
+    nacos_server: NacosServer, credentials: PasswordAuth | None, key: str
+) -> None:
+    with anyio.fail_after(20):
+        async with _client(nacos_server, credentials) as first, _client(nacos_server, credentials) as second:
+            with anyio.CancelScope() as scope:
+                async with first.lock(key, ttl=60):
+                    scope.cancel()
+                    await anyio.sleep_forever()
+            with anyio.fail_after(3):
+                while True:
+                    async with second.try_lock(key) as lease:
+                        if lease is not None:
+                            break
+                    await anyio.sleep(0.1)
+
+
+async def test_the_server_names_locks_across_namespaces(
+    nacos_server: NacosServer, credentials: PasswordAuth | None, key: str
+) -> None:
+    with anyio.fail_after(20):
+        async with (
+            _client(nacos_server, credentials, "asyncnacos-a") as first,
+            _client(nacos_server, credentials, "asyncnacos-b") as second,
+            first.lock(key),
+            second.try_lock(key) as refused,
+        ):
+            pass
+
+    assert refused is None
+
+
+async def test_locks_raise_unsupported_on_nacos_2(nacos_server: NacosServer, credentials: PasswordAuth | None) -> None:
+    if nacos_server.version != 2:
+        pytest.skip("needs a Nacos 2 server")
+
+    with anyio.fail_after(20):
+        async with _client(nacos_server, credentials) as client:
+            with pytest.raises(UnsupportedError, match="Nacos 3"):
+                async with client.lock("asyncnacos-unsupported"):
+                    pass
+            with pytest.raises(UnsupportedError, match="Nacos 3"):
+                async with client.try_lock("asyncnacos-unsupported"):
+                    pass
+
+
+async def test_waiters_acquire_in_queue_order_when_the_lock_is_held_past_their_wait_time(
+    nacos_server: NacosServer, credentials: PasswordAuth | None, key: str
+) -> None:
+    order: list[str] = []
+
+    async def wait(client: LockClient, name: str) -> None:
+        async with client.lock(key):
+            order.append(name)
+
+    with anyio.fail_after(60):
+        async with (
+            _client(nacos_server, credentials) as holder,
+            _client(nacos_server, credentials) as second,
+            _client(nacos_server, credentials) as third,
+            _client(nacos_server, credentials) as fourth,
+            anyio.create_task_group() as task_group,
+            holder.lock(key, ttl=5),
+        ):
+            for name, client in [("second", second), ("third", third), ("fourth", fourth)]:
+                task_group.start_soon(wait, client, name)
+                # Each waiter joins the queue before the next one starts.
+                await anyio.sleep(1)
+            # The server keeps a waiter queued for 15 seconds after it last asked to join.
+            await anyio.sleep(20)
+
+    assert order == ["second", "third", "fourth"]
+
+
+async def test_closing_the_connection_of_the_holder_ends_its_block_at_once_and_frees_the_lock(
+    nacos_server: NacosServer, credentials: PasswordAuth | None, key: str
+) -> None:
+    entered = anyio.Event()
+    errors: list[str] = []
+
+    async def hold(holder: LockClient) -> None:
+        try:
+            async with holder.lock(key, ttl=60):
+                entered.set()
+                await anyio.sleep_forever()
+        except LockLostError as exc:
+            errors.append(str(exc))
+
+    with anyio.fail_after(30):
+        async with (
+            TcpProxy(nacos_server.address.host, nacos_server.address.port + 1000) as proxy,
+            _through(proxy, nacos_server, credentials) as holder,
+            _client(nacos_server, credentials) as other,
+        ):
+            async with anyio.create_task_group() as task_group:
+                task_group.start_soon(hold, holder)
+                await entered.wait()
+                proxy.cut()
+                cut = anyio.current_time()
+            lost = anyio.current_time() - cut
+            async with other.lock(key, ttl=60):
+                acquired = anyio.current_time() - cut
+
+    # Far below the TTL, so only the closed connection ended the block and freed the lock.
+    assert (errors, lost < 2, acquired < 5) == (
+        [f"Lock {key} was lost: the connection that held it closed"],
+        True,
+        True,
+    )
+
+
+async def test_a_cancelled_waiter_never_frees_the_lock_of_another_holder(
+    nacos_server: NacosServer, credentials: PasswordAuth | None, key: str
+) -> None:
+    refused: list[bool] = []
+
+    with anyio.fail_after(60):
+        async with (
+            _client(nacos_server, credentials) as holder,
+            _client(nacos_server, credentials) as waiter,
+            _client(nacos_server, credentials) as other,
+            holder.lock(key, ttl=30),
+        ):
+            for _ in range(5):
+                with anyio.move_on_after(0.5):
+                    async with waiter.lock(key):
+                        pass
+                async with other.try_lock(key) as lease:
+                    refused.append(lease is None)
+
+    assert refused == [True] * 5
+
+
+async def test_locks_raise_unsupported_before_nacos_3_3(
+    nacos_server: NacosServer, credentials: PasswordAuth | None
+) -> None:
+    if not (3,) <= nacos_server.release < (3, 3):
+        pytest.skip("needs Nacos 3.0 to 3.2, whose locks have no owners")
+    key = f"asyncnacos-{uuid.uuid4().hex[:12]}"
+
+    with anyio.fail_after(20):
+        async with _client(nacos_server, credentials) as client:
+            with pytest.raises(UnsupportedError, match=r"Nacos 3\.3"):
+                async with client.lock(key):
+                    pass
+            with pytest.raises(UnsupportedError, match=r"Nacos 3\.3"):
+                async with client.try_lock(f"{key}-try"):
+                    pass

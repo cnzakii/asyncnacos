@@ -1,0 +1,299 @@
+"""connect_grpc: the gRPC connection of one service module, kept ready across server failures."""
+
+import itertools
+import logging
+import random
+from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence
+from contextlib import aclosing, asynccontextmanager
+from typing import TypeVar, cast
+
+import anyio
+
+from asyncnacos.exceptions import NacosError, UnavailableError
+from asyncnacos.protocol import Module, Request, Resource, Response
+from asyncnacos.protocol.messages.connection import ConnectResetRequest, HealthCheckRequest
+from asyncnacos.utils.background import background
+from asyncnacos.utils.backoff import Backoff
+from asyncnacos.utils.failure import report_failure, report_recovery
+from asyncnacos.utils.latest import Latest
+
+from ..address import Address
+from ..rpc import PushHandler, Rpc, Session, Signer, check_response
+from ..tls import TLS
+from .connection import Connection, ConnectionSettings, open_connection
+
+__all__ = ["connect_grpc"]
+
+_logger = logging.getLogger(__name__)
+
+R = TypeVar("R", bound=Response)
+
+_DEFAULT_BACKOFF = Backoff()
+_RETRIES = 3
+_RETRY_DELAY = 0.1
+_HEALTH_CHECK_TRIES = 3
+_HEALTH_CHECK_TIMEOUT = 3.0
+_UNREGISTERED = 301
+_NO_RIGHT = 403
+# A connection that ends sooner counts as a failed attempt, so that a server dropping every connection gets backoff.
+_STABLE = 3.0
+
+
+@asynccontextmanager
+async def connect_grpc(
+    *,
+    module: Module,
+    servers: Latest[Sequence[Address]],
+    handle: PushHandler,
+    signer: Signer | None = None,
+    namespace: str = "",
+    tls: TLS | None = None,
+    timeout: float = 3.0,
+    backoff: Backoff = _DEFAULT_BACKOFF,
+    keepalive: float = 5.0,
+    port_offset: int = 1000,
+    labels: Mapping[str, str] | None = None,
+) -> AsyncGenerator[Rpc]:
+    """Keep a connection to one of the servers while the context is open.
+
+    A supervisor task connects to the servers in turn from a random start, waits with the backoff after each round
+    in which every server failed, and reconnects whenever the connection is lost, fails its health check, is reset
+    by the server, is unknown to the server, or its server leaves the list. The health check runs when nothing went
+    through the connection for `keepalive` seconds. A connection that ends within a few seconds counts as a failed
+    attempt. Pushes other than client detection and connect reset go to `handle`. The channels connect directly,
+    ignoring proxy environment variables such as `grpc_proxy`.
+
+    Leaving the context normally ends the stream after answering the push in progress; an exception or a cancellation
+    releases everything at once. Either way the iterations of `Rpc.sessions` end.
+
+    Args:
+        module: The service module, sent as the `module` label.
+        servers: The server list and its changes; it may be empty for a while.
+        handle: Answers the pushes of the services; it must not await I/O.
+        signer: Adds credentials to each request, or None to send none.
+        namespace: The namespace of the connection setup.
+        tls: TLS settings, or None for plaintext channels.
+        timeout: Seconds that entering waits for the first connection, and the default time limit of a request,
+            retries included.
+        backoff: The delays between rounds of failed connection attempts.
+        keepalive: Seconds without traffic after which the connection is health checked.
+        port_offset: Added to the port of a server address to get its gRPC port.
+        labels: Extra labels of the connection setup; `source`, `module` and `tls.enable` are always set.
+
+    Yields:
+        The Rpc of the connection.
+
+    Raises:
+        UnavailableError: No connection was ready within the timeout.
+    """
+    settings = ConnectionSettings(
+        port_offset=port_offset,
+        labels={**(labels or {}), "source": "sdk", "module": module, "tls.enable": "false" if tls is None else "true"},
+        tenant=namespace,
+        tls=tls,
+        timeout=timeout,
+    )
+    current: Latest[Connection | None] = Latest(None)
+    try:
+        async with background(_supervise, settings, handle, servers, current, backoff, keepalive):
+            if await _ready(current, timeout) is None:
+                raise UnavailableError(f"No {module} server was ready within {timeout} s")
+            yield _GrpcRpc(current, signer, timeout)
+            live = current.value
+            if live is not None:
+                await live.close()
+    finally:
+        current.close()
+
+
+class _GrpcRpc:
+    """The Rpc of `connect_grpc`, which follows the connection that the supervisor publishes."""
+
+    def __init__(self, current: Latest[Connection | None], signer: Signer | None, timeout: float) -> None:
+        self._current = current
+        self._signer = signer
+        self._timeout = timeout
+
+    async def request(
+        self,
+        message: Request[R],
+        *,
+        resource: Resource,
+        headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+        session: Session | None = None,
+    ) -> R:
+        """Send a request; see `Rpc.request`."""
+        limit = self._timeout if timeout is None else timeout
+        headers = {**(headers or {}), **({} if self._signer is None else self._signer.headers(resource))}
+        if session is not None:
+            # The sessions of this Rpc are its connections.
+            return await self._request_on(cast(Connection, session), message, headers, limit)
+        failure = "no connection was ready"
+        unknown: Connection | None = None
+        with anyio.move_on_after(limit):
+            for attempt in range(_RETRIES + 1):
+                if attempt:
+                    await anyio.sleep(min(_RETRY_DELAY, limit / 3))
+                connection = await _connection(self._current, unknown)
+                failure = f"{connection.address} did not answer"
+                try:
+                    response = await connection.request(message, headers=headers, timeout=limit)
+                except UnavailableError as exc:
+                    failure = exc.message
+                    _logger.debug("%s failed on attempt %d: %s", type(message).__name__, attempt + 1, failure)
+                    continue
+                if self._known(connection, response):
+                    return check_response(message, response)
+                failure = f"{connection.address} no longer knows the connection"
+                unknown = connection
+        raise UnavailableError(f"{type(message).__name__} got no answer within {limit} s: {failure}")
+
+    async def sessions(self) -> AsyncGenerator[Session]:
+        """Iterate over the current session and each new one; see `Rpc.sessions`."""
+        async with aclosing(aiter(self._current)) as connections:
+            async for connection in connections:
+                if connection is not None and not connection.closed:
+                    yield connection
+
+    async def abilities(self) -> Mapping[str, bool]:
+        """Return the abilities of the server of a session; see `Rpc.abilities`."""
+        connection = await _ready(self._current, self._timeout)
+        if connection is None:
+            raise UnavailableError(f"No server was ready within {self._timeout} s")
+
+        return connection.abilities
+
+    async def _request_on(
+        self, connection: Connection, message: Request[R], headers: Mapping[str, str], limit: float
+    ) -> R:
+        if not connection.closed:
+            response = await connection.request(message, headers=headers, timeout=limit)
+            if self._known(connection, response) and not connection.closed:
+                return check_response(message, response)
+        raise UnavailableError(f"{type(message).__name__} lost its connection {connection.id} to {connection.address}")
+
+    def _known(self, connection: Connection, response: Response) -> bool:
+        """Return whether the server knew the connection that `response` came on, abandoning one that it did not."""
+        if response.error_code == _NO_RIGHT and self._signer is not None:
+            self._signer.refresh()
+        if response.error_code != _UNREGISTERED:
+            return True
+        _logger.warning("%s no longer knows %r; reconnecting", connection.address, connection)
+        connection.abandon()
+        return False
+
+
+async def _ready(current: Latest[Connection | None], timeout: float) -> Connection | None:
+    with anyio.move_on_after(timeout):
+        return await _connection(current, None)
+    return None
+
+
+async def _connection(current: Latest[Connection | None], excluding: Connection | None) -> Connection:
+    async with aclosing(aiter(current)) as connections:
+        async for connection in connections:
+            if connection is not None and connection is not excluding and not connection.closed:
+                return connection
+    raise UnavailableError("The connection is closed")
+
+
+async def _supervise(
+    settings: ConnectionSettings,
+    handle: PushHandler,
+    servers: Latest[Sequence[Address]],
+    current: Latest[Connection | None],
+    backoff: Backoff,
+    keepalive: float,
+) -> None:
+    rotation = itertools.count(random.randrange(1 << 16))
+    delays = backoff.delays()
+    failures = 0
+    reset: ConnectResetRequest | None = None
+    while True:
+        addresses = servers.value
+        if not addresses:
+            delay = next(delays)
+            report_failure(UnavailableError("The server list is empty"), "choose a server", delay)
+            await anyio.sleep(delay)
+            continue
+        address = _choose(addresses, reset, rotation)
+        reset = None
+        connected = anyio.current_time()
+        try:
+            reset = await _serve(address, settings, handle, servers, current, keepalive)
+        except Exception as exc:
+            report_failure(exc, f"connect to {address}")
+        else:
+            if anyio.current_time() - connected >= _STABLE:
+                failures = 0
+                delays = backoff.delays()
+                continue
+        failures += 1
+        if failures >= len(addresses):
+            failures = 0
+            delay = next(delays)
+            # Each failed attempt was reported already.
+            _logger.debug("No server answered; retrying in %.1f s", delay)
+            await anyio.sleep(delay)
+
+
+def _choose(addresses: Sequence[Address], reset: ConnectResetRequest | None, rotation: Iterator[int]) -> Address:
+    if reset is not None and reset.server_ip:
+        named = [address for address in addresses if address.host == reset.server_ip]
+        exact = [address for address in named if str(address.port) == reset.server_port]
+        if named:
+            return (exact or named)[0]
+        _logger.warning("Asked to reconnect to %s, which is not in the server list; choosing another", reset.server_ip)
+    return addresses[next(rotation) % len(addresses)]
+
+
+async def _serve(
+    address: Address,
+    settings: ConnectionSettings,
+    handle: PushHandler,
+    servers: Latest[Sequence[Address]],
+    current: Latest[Connection | None],
+    keepalive: float,
+) -> ConnectResetRequest | None:
+    async with open_connection(address, settings, handle) as connection:
+        _logger.info("Connected to %s with connection %s", address, connection.id)
+        report_recovery()
+        current.publish(connection)
+        try:
+            async with background(_check_health, connection, keepalive), background(_follow, connection, servers):
+                await connection.wait_closed()
+        finally:
+            current.publish(None)
+        _logger.info("Disconnected from %s; reconnecting", address)
+    return connection.reset
+
+
+async def _check_health(connection: Connection, keepalive: float) -> None:
+    while True:
+        await anyio.sleep(connection.last_active + keepalive - anyio.current_time())
+        if anyio.current_time() - connection.last_active < keepalive:
+            continue
+        if not await _healthy(connection):
+            _logger.warning("%s failed the health check; reconnecting", connection.address)
+            connection.abandon()
+            return
+
+
+async def _healthy(connection: Connection) -> bool:
+    for _ in range(_HEALTH_CHECK_TRIES):
+        try:
+            response = await connection.request(HealthCheckRequest(), headers={}, timeout=_HEALTH_CHECK_TIMEOUT)
+        except NacosError:
+            continue
+        return response.success
+    return False
+
+
+async def _follow(connection: Connection, servers: Latest[Sequence[Address]]) -> None:
+    async with aclosing(aiter(servers)) as lists:
+        async for addresses in lists:
+            if connection.address not in addresses:
+                _logger.info("%s left the server list; switching servers", connection.address)
+                await connection.close()
+                return
