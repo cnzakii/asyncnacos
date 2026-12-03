@@ -221,8 +221,8 @@ async def test_a_cancelled_waiter_never_frees_the_lock_of_another_holder(
             holder.lock(key, ttl=30),
         ):
             for _ in range(5):
-                with anyio.move_on_after(0.5):
-                    async with waiter.lock(key):
+                with pytest.raises(TimeoutError):
+                    async with waiter.lock(key, timeout=0.5):
                         pass
                 async with other.try_lock(key) as lease:
                     refused.append(lease is None)

@@ -285,6 +285,49 @@ async def test_a_cancelled_wait_leaves_the_queue_in_the_background_without_relea
     )
 
 
+async def test_a_wait_past_the_timeout_raises_timeout_error_and_leaves_the_queue() -> None:
+    fake, server = connected()
+    server.holders["k"] = "other"
+
+    with anyio.fail_after(5):
+        async with open_locks(fake) as locks:
+            with pytest.raises(TimeoutError):
+                async with locks.lock("k", ttl=30.0, timeout=0.05):
+                    pytest.fail("the lock was held")
+            # The head of the queue asks once more at once, then the wait ends at the timeout.
+            await fake.requested(LockOperationRequest, 3)
+            await wait_all_tasks_blocked()
+
+    assert (server.operations, server.holders, server.queues) == (
+        [_ACQUIRE, _ACQUIRE, _CANCEL_WAIT],
+        {"k": "other"},
+        {"k": []},
+    )
+
+
+async def test_the_timeout_covers_a_wait_for_a_session() -> None:
+    fake = FakeRpc(timeout=5.0)
+    FakeLockServer(fake)
+
+    with anyio.fail_after(1):
+        async with open_locks(fake) as locks:
+            with pytest.raises(TimeoutError):
+                async with locks.lock("k", ttl=30.0, timeout=0.05):
+                    pytest.fail("the lock was held")
+
+    assert fake.sent == []
+
+
+async def test_the_timeout_limits_the_wait_alone_never_the_block() -> None:
+    fake, server = connected()
+
+    with anyio.fail_after(5):
+        async with open_locks(fake) as locks, locks.lock("k", ttl=30.0, timeout=0.05):
+            await anyio.sleep(0.1)
+
+    assert (server.operations, server.holders) == ([_ACQUIRE, _RELEASE], {})
+
+
 @pytest.mark.parametrize(
     ("free", "answered", "operations", "holders"),
     [
@@ -417,6 +460,8 @@ async def test_the_entry_points_validate_their_arguments_before_sending(nacos: F
                 client.try_lock("k", ttl=math.inf)
             with pytest.raises(ValueError, match=r"\$\.renew"):
                 client.lock("k", renew=_NOT_A_BOOL)
+            with pytest.raises(ValueError, match=r"\$\.timeout"):
+                client.lock("k", timeout=0)
 
     assert [name for name in nacos.received_types() if name.startswith("Lock")] == []
 

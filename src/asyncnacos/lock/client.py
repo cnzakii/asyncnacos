@@ -45,6 +45,7 @@ class _Wanted(msgspec.Struct, frozen=True, kw_only=True):
     key: Annotated[str, msgspec.Meta(min_length=1)]
     ttl: Annotated[float, msgspec.Meta(ge=0.001, le=_MAX_TTL)]
     renew: bool
+    timeout: Annotated[float, msgspec.Meta(gt=0)] | None = None
 
 
 class _Waiter:
@@ -106,10 +107,15 @@ class Locks:
         await self._stack.__aexit__(exc_type, exc, traceback)
 
     @asynccontextmanager
-    async def lock(self, key: str, ttl: float, *, renew: bool = True) -> AsyncGenerator[Lease]:
-        """Hold a lock while the block runs, waiting until it is free; see `LockClient.lock`."""
-        await self._check()
-        lease = await self._wait(_instance(key, ttl))
+    async def lock(
+        self, key: str, ttl: float, *, renew: bool = True, timeout: float | None = None
+    ) -> AsyncGenerator[Lease]:
+        """Hold a lock while the block runs, waiting until it is free or `timeout` passes; see `LockClient.lock`."""
+        # The limit covers the acquisition, a wait for a session included, never the block. Reaching it leaves the
+        # queue in the background, as any cancellation does.
+        with anyio.fail_after(timeout):
+            await self._check()
+            lease = await self._wait(_instance(key, ttl))
         async with hold(lease, renew_every=self._renew_every, backoff=self._backoff, renew=renew):
             yield lease
 
@@ -284,16 +290,14 @@ class LockClient:
     ) -> None:
         await self._stack.__aexit__(exc_type, exc, traceback)
 
-    def lock(self, key: str, *, ttl: float = 30.0, renew: bool = True) -> AbstractAsyncContextManager[Lease]:
-        """Hold a lock while the context is open, waiting for as long as another owner holds it.
+    def lock(
+        self, key: str, *, ttl: float = 30.0, renew: bool = True, timeout: float | None = None
+    ) -> AbstractAsyncContextManager[Lease]:
+        """Hold a lock while the context is open, waiting while another owner holds it, for at most `timeout`.
 
         The client waits in the queue of the server, which tells it when the lock is free, and asks again every
-        5 seconds in case the notification is lost. To bound the wait, cancel it, as with any lock of AnyIO or asyncio;
-        to not wait at all, use `try_lock`:
-
-            with anyio.fail_after(5):
-                async with client.lock("orders"):
-                    ...
+        5 seconds in case the notification is lost. `timeout` limits the wait alone, never the block; to not wait
+        at all, use `try_lock`.
 
         A lock is not reentrant: a second `lock` of a key that the client holds waits for the first to end.
         While the block runs, the client renews the lease unless `renew` is false, and losing it, as when the
@@ -314,19 +318,22 @@ class LockClient:
                 1800, the longest that a server keeps a lock.
             renew: Whether to renew the lease while the block runs. When false, the lease is lost once `ttl`
                 passes after the acquisition, if the block still runs.
+            timeout: The most seconds to wait for the lock, or None (the default) to wait for as long as it takes.
 
         Raises:
-            ValueError: `key`, `ttl` or `renew` is invalid, on calling.
+            ValueError: `key`, `ttl`, `renew` or `timeout` is invalid, on calling.
+            TimeoutError: On entering, the lock was not acquired within `timeout`; the client leaves the queue of
+                the server in the background.
             UnsupportedError: On entering, the server has no locks, or not those of Nacos 3.3.
-            UnavailableError: On entering, no server answered within the timeout, or the client closed while
-                the acquisition waited.
+            UnavailableError: On entering, no server answered within the timeout of the client, or the client
+                closed while the acquisition waited.
             AuthError: On entering, the server refused the permission.
             ServerError: On entering, the server answered with another failure.
             LockLostError: On leaving, the lease was lost while the block ran; the message gives the reason. An
                 exception of the body, or a cancellation from outside, propagates instead.
         """
-        wanted = msgspec.convert({"key": key, "ttl": ttl, "renew": renew}, _Wanted)
-        return self._opened.locks.lock(wanted.key, wanted.ttl, renew=wanted.renew)
+        wanted = msgspec.convert({"key": key, "ttl": ttl, "renew": renew, "timeout": timeout}, _Wanted)
+        return self._opened.locks.lock(wanted.key, wanted.ttl, renew=wanted.renew, timeout=wanted.timeout)
 
     def try_lock(self, key: str, *, ttl: float = 30.0, renew: bool = True) -> AbstractAsyncContextManager[Lease | None]:
         """Hold a lock while the context is open if no other owner holds it now, without waiting.
@@ -344,7 +351,8 @@ class LockClient:
         Raises:
             ValueError: `key`, `ttl` or `renew` is invalid, on calling.
             UnsupportedError: On entering, the server has no locks, or not those of Nacos 3.3.
-            UnavailableError: On entering, no server answered within the timeout, or the client closed meanwhile.
+            UnavailableError: On entering, no server answered within the timeout of the client, or the client
+                closed meanwhile.
             AuthError: On entering, the server refused the permission.
             ServerError: On entering, the server answered with another failure.
             LockLostError: On leaving, the lease was lost while the block ran; see `lock`.
