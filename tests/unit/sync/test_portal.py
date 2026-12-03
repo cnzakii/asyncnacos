@@ -1,6 +1,10 @@
 import asyncio
+import os
+import signal
+import sys
 import threading
-from collections.abc import AsyncGenerator, AsyncIterator
+import time
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from types import TracebackType
@@ -8,7 +12,7 @@ from types import TracebackType
 import anyio
 import pytest
 
-from asyncnacos.sync.portal import Portal
+from asyncnacos.sync.portal import _WAITS, Portal
 from asyncnacos.utils.latest import Latest
 
 
@@ -38,6 +42,11 @@ class _Client:
     async def echo(self, value: int) -> int:
         return value
 
+    async def hang_briefly(self, started: threading.Event) -> None:
+        """Set `started`, then return after 0.5 seconds."""
+        started.set()
+        await anyio.sleep(0.5)
+
     async def gather(self, value: int, *, count: int) -> int:
         """Return `value` once `count` calls are running at once."""
         assert self._gathered is not None
@@ -52,6 +61,14 @@ class _Client:
     async def watch(self) -> AsyncGenerator[AsyncIterator[int]]:
         assert self._values is not None
         yield aiter(self._values)
+
+    async def hang(self, started: threading.Event, cancelled: threading.Event) -> None:
+        """Set `started`, then run until cancelled, which sets `cancelled`."""
+        try:
+            started.set()
+            await anyio.sleep_forever()
+        finally:
+            cancelled.set()
 
     @asynccontextmanager
     async def stuck(self, entering: threading.Event) -> AsyncGenerator[None]:
@@ -213,3 +230,136 @@ def test_an_interrupt_of_a_block_cancels_its_contexts_and_reaches_the_caller_as_
 
     assert (caught.value, set(threading.enumerate())) == (interrupt, before)
     assert isinstance(client.left, asyncio.CancelledError)
+
+
+_POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot send SIGINT to one process")
+
+
+@pytest.fixture
+def python_sigint() -> Iterator[None]:
+    """Let Python handle SIGINT, which a process started in the background of a shell ignores."""
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    yield
+    signal.signal(signal.SIGINT, previous)
+
+
+def _interrupt_when(started: threading.Event, *, times: int = 1) -> threading.Thread:
+    """Send SIGINT to this process `times` times, 0.2 seconds apart, once `started` is set."""
+
+    def send() -> None:
+        assert started.wait(5)
+        for _ in range(times):
+            time.sleep(0.2)
+            os.kill(os.getpid(), signal.SIGINT)
+
+    thread = threading.Thread(target=send)
+    thread.start()
+    return thread
+
+
+@_POSIX_ONLY
+@pytest.mark.usefixtures("python_sigint")
+def test_ctrl_c_while_a_call_waits_cancels_the_call_and_raises_keyboard_interrupt_once_it_ended() -> None:
+    client = _Client()
+    started = threading.Event()
+
+    cancelled = threading.Event()
+
+    with Portal(client, name="Test") as portal:
+        sender = _interrupt_when(started)
+        with pytest.raises(KeyboardInterrupt):
+            portal.call(client.hang, started, cancelled)
+        sender.join()
+        after = portal.call(client.echo, 1)
+
+    assert (cancelled.wait(5), after) == (True, 1)
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+@_POSIX_ONLY
+@pytest.mark.usefixtures("python_sigint")
+def test_ctrl_c_while_an_iteration_waits_cancels_its_context_and_leaves_the_client() -> None:
+    client = _Client()
+    started = threading.Event()
+    before = set(threading.enumerate())
+
+    def watch() -> None:
+        with Portal(client, name="Test") as portal, portal.iterate(client.watch) as values:
+            for _ in values:
+                # The next step waits for a value that never comes.
+                started.set()
+
+    sender = _interrupt_when(started)
+    with pytest.raises(KeyboardInterrupt):
+        watch()
+    sender.join()
+
+    assert (isinstance(client.left, asyncio.CancelledError), set(threading.enumerate())) == (True, before)
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+class _SlowToLeave(_Client):
+    """A client that takes 3 seconds to leave, whatever cancels it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.leaving = threading.Event()
+
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
+    ) -> None:
+        self.leaving.set()
+        with anyio.CancelScope(shield=True):
+            await anyio.sleep(3)
+
+
+@_POSIX_ONLY
+@pytest.mark.usefixtures("python_sigint")
+def test_a_second_ctrl_c_raises_at_once_while_the_first_one_waits_for_the_client_to_leave() -> None:
+    client = _SlowToLeave()
+    sender = _interrupt_when(client.leaving, times=2)
+    began = time.monotonic()
+
+    with pytest.raises(KeyboardInterrupt), Portal(client, name="Test"):
+        pass
+    waited = time.monotonic() - began
+    sender.join()
+
+    assert waited < 2
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+@_POSIX_ONLY
+@pytest.mark.usefixtures("python_sigint")
+def test_a_sigint_handler_of_the_caller_stays_in_charge() -> None:
+    client = _Client()
+    started = threading.Event()
+    received: list[int] = []
+    previous = signal.signal(signal.SIGINT, lambda signum, frame: received.append(signum))
+
+    try:
+        with Portal(client, name="Test") as portal:
+            sender = _interrupt_when(started)
+            # The handler returns, so the call goes on until its shielded part ends.
+            portal.call(client.hang_briefly, started)
+            sender.join()
+        handler = signal.getsignal(signal.SIGINT)
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+    assert (received, handler is not signal.default_int_handler) == ([signal.SIGINT], True)
+
+
+@pytest.mark.usefixtures("python_sigint")
+def test_ctrl_c_during_a_wait_without_a_cancellation_is_raised_when_the_wait_ends() -> None:
+    waited: list[str] = []
+
+    def wait() -> None:
+        with _WAITS.wait():
+            signal.raise_signal(signal.SIGINT)
+            waited.append("after the signal")
+
+    with pytest.raises(KeyboardInterrupt):
+        wait()
+
+    assert (waited, signal.getsignal(signal.SIGINT) is signal.default_int_handler) == (["after the signal"], True)

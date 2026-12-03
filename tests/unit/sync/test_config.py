@@ -28,8 +28,15 @@ from asyncnacos.sync import SyncConfigClient
 
 # Watches until Ctrl+C, then says how the interrupt reached it.
 _WATCH_UNTIL_INTERRUPTED = """
+import faulthandler
+import signal
 import sys
 from asyncnacos.sync import SyncConfigClient
+
+# A process started in the background of a shell ignores SIGINT unless it restores the handler of Python.
+signal.signal(signal.SIGINT, signal.default_int_handler)
+# A process that hangs prints where each of its threads is, then exits.
+faulthandler.dump_traceback_later(15, exit=True)
 
 try:
     with SyncConfigClient(servers=[sys.argv[1]], grpc_port_offset=int(sys.argv[2]), timeout=5.0) as client:
@@ -94,13 +101,16 @@ def test_ctrl_c_in_a_watch_reaches_the_caller_as_keyboard_interrupt_and_closes_t
     command = [sys.executable, "-c", _WATCH_UNTIL_INTERRUPTED, str(nacos.address), str(PORT_OFFSET)]
 
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
-        assert process.stdout is not None
-        watching = process.stdout.readline()
-        process.send_signal(signal.SIGINT)
-        out, err = process.communicate(timeout=10)
+        try:
+            assert process.stdout is not None
+            watching = process.stdout.readline()
+            process.send_signal(signal.SIGINT)
+            out, err = process.communicate(timeout=30)
+        finally:
+            process.kill()
 
     # gRPC may log about the fork that started the process, so only a traceback counts on stderr.
-    assert (watching, out, process.returncode, "Traceback" in err) == ("watching\n", "interrupted\n", 0, False)
+    assert (watching, out, process.returncode, "Traceback" in err) == ("watching\n", "interrupted\n", 0, False), err
 
 
 def _leave(context: AbstractContextManager[object]) -> None:

@@ -18,7 +18,8 @@ User-visible changes to asyncnacos are recorded here.
   it closes; `renew=False` holds a lock for a fixed TTL. Locks need Nacos 3.3
   or later and raise `UnsupportedError` on older servers.
 - `asyncnacos.sync`: `SyncConfigClient`, `SyncNamingClient` and
-  `SyncLockClient`, blocking clients with the same shape.
+  `SyncLockClient`, blocking clients with the same shape. Ctrl+C during a
+  blocking call cancels it and raises `KeyboardInterrupt`.
 - Username and password or access-key authentication, static server lists or
   an address server, TLS, local snapshots and failover files.
 - Support for Nacos 2.3 to 2.5 and 3.0 to 3.3 on CPython 3.11 to 3.14.
