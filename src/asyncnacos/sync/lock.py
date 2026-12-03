@@ -1,13 +1,9 @@
 """SyncLockClient, the blocking client of the Nacos lock service, and SyncLease, a lock that it holds."""
 
-import math
 from collections.abc import AsyncGenerator
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, asynccontextmanager
 from types import TracebackType
-from typing import Annotated, Self
-
-import anyio
-import msgspec
+from typing import Self
 
 from asyncnacos import lock
 from asyncnacos.core.args import ClientArgs, Unpack
@@ -15,10 +11,6 @@ from asyncnacos.core.args import ClientArgs, Unpack
 from .portal import Portal
 
 __all__ = ["SyncLease", "SyncLockClient"]
-
-
-class _Wait(msgspec.Struct, frozen=True):
-    timeout: Annotated[float, msgspec.Meta(gt=0)] | None
 
 
 class SyncLease:
@@ -116,9 +108,8 @@ class SyncLockClient:
             LockLostError: On leaving, the lease was lost while the block ran; the message gives the reason. An
                 exception of the body propagates instead.
         """
-        wait = msgspec.convert({"timeout": timeout}, _Wait)
         return self._portal.enter(
-            lambda: _held(self._portal, self._client.lock(key, ttl=ttl, renew=renew), wait.timeout)
+            lambda: _held(self._portal, self._client.lock(key, ttl=ttl, renew=renew, timeout=timeout))
         )
 
     def try_lock(self, key: str, *, ttl: float = 30.0, renew: bool = True) -> AbstractContextManager[SyncLease | None]:
@@ -153,15 +144,9 @@ class SyncLockClient:
 
 
 @asynccontextmanager
-async def _held(
-    portal: Portal, context: AbstractAsyncContextManager[lock.Lease], timeout: float | None
-) -> AsyncGenerator[SyncLease]:
-    # The lock holds cancel scopes open across its block, so the limit of the wait is a scope around the whole
-    # block, lifted once the lock is held.
-    with anyio.fail_after(timeout) as scope:
-        async with context as lease:
-            scope.deadline = math.inf
-            yield SyncLease(portal, lease)
+async def _held(portal: Portal, context: AbstractAsyncContextManager[lock.Lease]) -> AsyncGenerator[SyncLease]:
+    async with context as lease:
+        yield SyncLease(portal, lease)
 
 
 @asynccontextmanager

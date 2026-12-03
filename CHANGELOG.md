@@ -15,8 +15,9 @@ User-visible changes to asyncnacos are recorded here.
   them.
 - `LockClient`: distributed locks that renew themselves while their block runs
   and cancel it when the lock is lost, including when the connection that holds
-  it closes; `renew=False` holds a lock for a fixed TTL. Locks need Nacos 3.3
-  or later and raise `UnsupportedError` on older servers.
+  it closes; `timeout` limits the wait for a lock, and `renew=False` holds a
+  lock for a fixed TTL. Locks need Nacos 3.3 or later and raise
+  `UnsupportedError` on older servers.
 - `asyncnacos.sync`: `SyncConfigClient`, `SyncNamingClient` and
   `SyncLockClient`, blocking clients with the same shape.
 - Username and password or access-key authentication, static server lists or

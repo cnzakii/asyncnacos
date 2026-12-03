@@ -274,8 +274,9 @@ from asyncnacos import LockLostError
 from asyncnacos.lock import LockClient
 
 async with LockClient(servers=["127.0.0.1:8848"]) as locks:
-    # Waits while another owner holds the lock.
-    async with locks.lock("daily-report", ttl=30):
+    # Waits while another owner holds the lock, for at most 10 seconds;
+    # TimeoutError if it is still taken. The timeout never limits the block.
+    async with locks.lock("daily-report", ttl=30, timeout=10):
         await build_report()
 
     # Does not wait: the lease is None if the lock is taken.
