@@ -14,9 +14,11 @@ _Base = asyncio.ProactorEventLoop if sys.platform == "win32" else asyncio.Select
 class _Loop(_Base):
     """The event loop of each test, which ignores the late gRPC events meant for loops that closed before.
 
-    grpc.aio hands the completion of a cancelled call to the loop that made it, also after that loop closed; the
-    loop that handles the events then logs `RuntimeError: Event loop is closed`, which the test runner of AnyIO
-    would raise in whatever test runs next. The call had ended for its caller already, so nothing is lost.
+    grpc.aio hands the completion of a cancelled call to the loop that made it, also after that loop closed, as
+    every test and every blocking client closes its own. Where the loops deliver the events, as on Linux and macOS,
+    the loop that handles them logs `RuntimeError: Event loop is closed`, which the test runner of AnyIO would raise
+    in whatever test runs next; the call had ended for its caller already, so nothing is lost. On Windows the
+    thread of grpc that delivers the events may stop on that error instead, see the unit job of the CI workflow.
     """
 
     def call_exception_handler(self, context: dict[str, Any]) -> None:
