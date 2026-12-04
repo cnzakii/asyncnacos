@@ -29,6 +29,10 @@ jobs:
         include:
           # One interpreter on each additional OS catches platform-specific
           # behavior, such as local file paths, without multiplying the matrix.
+          # grpc.aio delivers the late events of a closed event loop's calls
+          # from its own thread on Windows, which may stop on them and leave
+          # the gRPC tests that follow waiting until the job times out; rerun
+          # the job then. See the event loop in tests/conftest.py.
           - os: windows-latest
             python-version: "3.13"
           - os: macos-latest
