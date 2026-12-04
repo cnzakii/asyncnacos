@@ -24,6 +24,26 @@ T = TypeVar("T")
 
 _ExcInfo = tuple[type[BaseException] | None, BaseException | None, TracebackType | None]
 
+# How long the main thread blocks at a time while it waits for the event loop.
+_WAIT_SLICE = 0.05
+
+
+def _result(future: Future[T]) -> T:
+    """Return the result of `future`, waking the main thread regularly so that its signal handlers run.
+
+    A signal that another thread receives, or that arrives just before the main thread starts to block, leaves a
+    wait without a timeout blocked, and its handler, such as the one of Ctrl+C, unrun until the wait ends.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return future.result()
+    while True:
+        try:
+            return future.result(timeout=_WAIT_SLICE)
+        except TimeoutError:
+            # The future may itself have failed with TimeoutError, as an acquisition past its limit does.
+            if future.done():
+                return future.result()
+
 
 class _Waits:
     """The waits of the main thread for the event loop, during which Ctrl+C is deferred.
@@ -131,7 +151,7 @@ class _Bridge(AbstractContextManager[T], Generic[T]):
         self._done = self._portal.start_task_soon(self._host)
         try:
             with _WAITS.wait(self._loop, self._done.cancel):
-                return self._entered.result()
+                return _result(self._entered)
         finally:
             # The caller was interrupted, as by KeyboardInterrupt; that stops the entering too.
             if not self._entered.done():
@@ -145,7 +165,7 @@ class _Bridge(AbstractContextManager[T], Generic[T]):
             # Closing the client ended the wait of the task before stopping the portal, which then refuses the call.
             with suppress(RuntimeError):
                 self._portal.call(self._left.set)
-            return self._done.result()
+            return _result(self._done)
 
     async def step(self, values: AsyncIterator[Any]) -> Any:
         """Return the next value of `values`, an iterator that the context yielded, in the event loop.
@@ -300,7 +320,7 @@ class Portal:
         future = opened.portal.start_task_soon(func)
         try:
             with _WAITS.wait(opened.loop, future.cancel):
-                return future.result()
+                return _result(future)
         finally:
             # The caller was interrupted, as by KeyboardInterrupt; that cancels the call too.
             future.cancel()

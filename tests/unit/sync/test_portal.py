@@ -243,14 +243,21 @@ def python_sigint() -> Iterator[None]:
     signal.signal(signal.SIGINT, previous)
 
 
-def _interrupt_when(started: threading.Event, *, times: int = 1) -> threading.Thread:
-    """Send SIGINT to this process `times` times, 0.2 seconds apart, once `started` is set."""
+def _interrupt_when(started: threading.Event, *, times: int = 1, to_sender: bool = False) -> threading.Thread:
+    """Send SIGINT `times` times, 0.2 seconds apart, once `started` is set.
+
+    The signal goes to the process, or with `to_sender` to the sending thread alone, as when the kernel hands Ctrl+C
+    to a thread other than the main one.
+    """
 
     def send() -> None:
         assert started.wait(5)
         for _ in range(times):
             time.sleep(0.2)
-            os.kill(os.getpid(), signal.SIGINT)
+            if to_sender:
+                signal.pthread_kill(threading.get_ident(), signal.SIGINT)
+            else:
+                os.kill(os.getpid(), signal.SIGINT)
 
     thread = threading.Thread(target=send)
     thread.start()
@@ -274,6 +281,23 @@ def test_ctrl_c_while_a_call_waits_cancels_the_call_and_raises_keyboard_interrup
 
     assert (cancelled.wait(5), after) == (True, 1)
     assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+@_POSIX_ONLY
+@pytest.mark.usefixtures("python_sigint")
+def test_ctrl_c_that_another_thread_receives_still_interrupts_a_waiting_call() -> None:
+    client = _Client()
+    started, cancelled = threading.Event(), threading.Event()
+
+    with Portal(client, name="Test") as portal:
+        sender = _interrupt_when(started, to_sender=True)
+        began = time.monotonic()
+        with pytest.raises(KeyboardInterrupt):
+            portal.call(client.hang, started, cancelled)
+        waited = time.monotonic() - began
+        sender.join()
+
+    assert (cancelled.wait(5), waited < 5) == (True, True)
 
 
 @_POSIX_ONLY

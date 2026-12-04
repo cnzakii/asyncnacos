@@ -35,13 +35,14 @@ from asyncnacos.sync import SyncConfigClient
 
 # A process started in the background of a shell ignores SIGINT unless it restores the handler of Python.
 signal.signal(signal.SIGINT, signal.default_int_handler)
-# A process that hangs prints where each of its threads is, then exits.
-faulthandler.dump_traceback_later(15, exit=True)
 
 try:
     with SyncConfigClient(servers=[sys.argv[1]], grpc_port_offset=int(sys.argv[2]), timeout=5.0) as client:
         with client.watch("d") as values:
             for _ in values:
+                # From here the interrupt is due; a process that hangs prints where each of its threads is, then
+                # exits, however long a loaded machine took to start it.
+                faulthandler.dump_traceback_later(15, exit=True)
                 print("watching", flush=True)
 except KeyboardInterrupt:
     print("interrupted", flush=True)
