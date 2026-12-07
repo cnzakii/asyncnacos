@@ -56,7 +56,7 @@ lint = [
     "pre-commit>=4.6,<5",
     "ruff>=0.17,<0.18",
 ]
-test = ["pytest>=9.1,<10", "pytest-cov>=7,<8"]
+test = ["hypothesis>=6.150,<7", "pytest>=9.1,<10", "pytest-cov>=7,<8"]
 type = ["ty==0.0.104", "types-protobuf>=5.27"]
 
 [tool.hatch.build.targets.wheel]
