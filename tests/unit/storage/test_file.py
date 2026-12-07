@@ -344,7 +344,12 @@ async def test_concurrent_saves_of_one_key_never_expose_a_mixed_value(tmp_path: 
 
     async def save_repeatedly(data: bytes) -> None:
         for _ in range(8):
-            await store.save_snapshot(_key(), data)
+            try:
+                await store.save_snapshot(_key(), data)
+            except PermissionError:
+                # Windows refuses to replace a file that a reader has open; the save fails whole, as it may.
+                if sys.platform != "win32":
+                    raise
 
     async def read_until_done() -> None:
         while not writers_done.is_set():
