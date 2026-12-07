@@ -52,8 +52,9 @@ class FakeSession:
         self.id = id
         self.abilities: Mapping[str, bool] = MappingProxyType(dict(abilities))
         self._closed = anyio.Event()
-        # The requests sent on this session alone, which its end cuts off as a closing connection does.
-        self._requests: set[anyio.CancelScope] = set()
+        # The requests sent on this session alone, which its end cuts off as a closing connection does, in the
+        # order they were sent, so that a test runs the same way each time.
+        self._requests: dict[anyio.CancelScope, None] = {}
 
     @property
     def closed(self) -> bool:
@@ -210,11 +211,11 @@ class FakeRpc:
     async def _answer_on(self, session: FakeSession, sent: Sent) -> Response:
         with anyio.CancelScope() as cut:
             if not session.closed:
-                session._requests.add(cut)
+                session._requests[cut] = None
                 try:
                     response = await self._answer(session, sent)
                 finally:
-                    session._requests.discard(cut)
+                    session._requests.pop(cut, None)
                 if not session.closed:
                     return response
         raise UnavailableError(f"{type(sent.message).__name__} lost its session {session.id}")
