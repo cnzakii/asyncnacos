@@ -78,9 +78,7 @@ class SharedEntriesMachine(AsyncMachine):
 
     async def _start(self) -> None:
         self.fake = FakeRpc()
-        self.shared: SharedEntries[int, _Entry] = SharedEntries(
-            self, action="sync", backoff=_BACKOFF, resync=None, timeout=2.0
-        )
+        self.shared: SharedEntries[int, _Entry] = SharedEntries(self, action="sync", backoff=_BACKOFF, timeout=2.0)
         self.spawn(each_session, self.fake, self._follow)
 
     async def _follow(self, session: Session) -> None:

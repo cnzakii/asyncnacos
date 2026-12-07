@@ -38,11 +38,11 @@ class SyncLease:
         return self._lease.held
 
     def release(self) -> None:
-        """Release the lock and stop renewing it; calling again, or leaving the block afterwards, does nothing.
+        """Release the lock and stop renewing it; once released, calling again or leaving the block does nothing.
 
         Raises:
-            LockLostError: The lease was lost before, on every call; the server may have given the lock to
-                another owner.
+            LockLostError: The lease was lost, or its TTL has run out, on this call and every later one; the server
+                may have given the lock to another owner.
         """
         self._portal.call(self._lease.release)
 

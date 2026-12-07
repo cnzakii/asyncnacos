@@ -1,8 +1,8 @@
 """Lease, a lock that the client holds, hold, which keeps it for a block, and Holdings, what one session holds."""
 
+import asyncio
 import enum
 import logging
-import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
@@ -96,11 +96,11 @@ class Holdings:
         Args:
             instance: The lock, and the owner that may hold it or wait for it.
             operation: RELEASE or CANCEL_WAIT.
-            deadline: When the server keeps nothing of the owner anyway, on the clock of `time.monotonic`: the
+            deadline: When the server keeps nothing of the owner anyway, on the clock of AnyIO: the
                 TTL after the last request that may have granted or renewed the lock was sent, or the wait time
                 after the last one that may have queued the owner.
         """
-        if not self.ended and time.monotonic() < deadline:
+        if not self.ended and anyio.current_time() < deadline:
             self._tasks.start_soon(self._undo, instance, operation, deadline)
 
     def end(self, reason: str) -> None:
@@ -116,7 +116,7 @@ class Holdings:
         await anyio.lowlevel.checkpoint_if_cancelled()
         action = f"{_ACTIONS[operation]} {instance.key}"
         delays = self._backoff.delays()
-        with anyio.move_on_after(deadline - time.monotonic()):
+        with anyio.move_on_after(deadline - anyio.current_time()):
             while True:
                 try:
                     await operate(self._rpc, self.session, instance, operation)
@@ -174,18 +174,20 @@ class Lease:
         Args:
             rpc: The transport.
             instance: The lock and its owner, as acquired.
-            sent: When the acquisition that the server granted was sent, on the clock of `time.monotonic`.
+            sent: When the acquisition that the server granted was sent, on the clock of AnyIO.
             holdings: What the session that acquired the lock holds, which the lease joins.
         """
         self.key = instance.key or ""
         self._rpc = rpc
         self._instance = instance
         self._ttl = (instance.expired_time or 0) / 1000
-        # Both on the clock of time.monotonic, which any thread reads: when the last request that may have given
-        # the lock its TTL was sent, answered or not, and when the server frees the lock unless a renewal succeeds.
+        # Both on the clock of the event loop: when the last request that may have given the lock its TTL was sent,
+        # answered or not, and when the server frees the lock unless a renewal succeeds.
         self._sent = sent
         self._expires = sent + self._ttl
         self._holdings = holdings
+        # The clock of the event loop, which `held` reads from any thread; that of asyncio is time.monotonic.
+        self._clock = asyncio.get_running_loop().time
         self._state = _State.HELD
         self._reason = ""
         # What leaving HELD stops: the renewal, and for a loss the body of the block that holds the lease.
@@ -201,17 +203,17 @@ class Lease:
         notices the loss, as while a blocking call keeps its event loop from running. It says what the client
         knows, which is behind the server by up to the TTL when the connection is cut. Any thread may read it.
         """
-        return self._state is _State.HELD and time.monotonic() < self._expires
+        return self._state is _State.HELD and self._clock() < self._expires
 
     async def release(self) -> None:
-        """Release the lock and stop renewing it; calling again, or leaving the block afterwards, does nothing.
+        """Release the lock and stop renewing it; once released, calling again or leaving the block does nothing.
 
         When the server does not answer within the timeout, or answers with an error, the release goes on in the
         background while the connection that acquired the lock stays open, until the lock would have expired.
 
         Raises:
-            LockLostError: The lease was lost before, or its TTL has run out, on every call; the server may have
-                given the lock to another owner.
+            LockLostError: The lease was lost, or its TTL has run out, on this call and every later one; the server
+                may have given the lock to another owner.
         """
         if self._state is _State.HELD and not self.held:
             # Its TTL ran out before its renewal could notice, as while a blocking call kept the event loop busy.
@@ -246,15 +248,15 @@ class Lease:
         interval = min(self._ttl / 3, every)
         with self._renewal:
             if not renew:
-                await anyio.sleep(max(0.0, self._expires - time.monotonic()))
+                await anyio.sleep(max(0.0, self._expires - anyio.current_time()))
                 self._expire()
                 return
             delay = interval
             delays = backoff.delays()
             while True:
-                await anyio.sleep(max(0.0, min(delay, self._expires - time.monotonic())))
+                await anyio.sleep(max(0.0, min(delay, self._expires - anyio.current_time())))
                 # Checked here, as a failure may arrive after the deadline without the scope of `_renew` cancelling it.
-                if time.monotonic() >= self._expires:
+                if anyio.current_time() >= self._expires:
                     self._expire()
                     return
                 try:
@@ -268,7 +270,7 @@ class Lease:
                     delays = backoff.delays()
 
     async def _renew(self) -> None:
-        sent = self._sent = time.monotonic()
+        sent = self._sent = anyio.current_time()
         # The server frees the lock at the deadline whatever happens to a request still on its way.
         with anyio.move_on_after(self._expires - sent):
             response = await operate(self._rpc, self._holdings.session, self._instance, LockOperation.RENEW)

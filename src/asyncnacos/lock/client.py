@@ -2,7 +2,6 @@
 
 import enum
 import math
-import time
 import uuid
 from collections.abc import AsyncGenerator
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, aclosing, asynccontextmanager
@@ -114,7 +113,7 @@ class Acquisition:
         self._deadline = None if wait else anyio.current_time() + locks._timeout
         self._owner = uuid.uuid4().hex
         self._state = _State.JOINING
-        # The session that the owner last asked on, when on the clock of time.monotonic, and what wakes its wait.
+        # The session that the owner last asked on, when on the clock of AnyIO, and what wakes its wait.
         self._holdings: Holdings | None = None
         self._sent = 0.0
         self._woken = anyio.Event()
@@ -148,7 +147,8 @@ class Acquisition:
                     # The delay also paces the requests while a session that failed is not yet known to have ended.
                     delay = next(delays)
                     report_failure(exc, f"acquire lock {self._key}", delay)
-                    await anyio.sleep(delay)
+                    # Without a wait, the deadline bounds the pause too; the next session lookup then raises.
+                    await anyio.sleep_until(min(anyio.current_time() + delay, self._deadline or math.inf))
                     continue
                 report_recovery()
                 delays = locks._backoff.delays()
@@ -186,15 +186,18 @@ class Acquisition:
         # A notification that arrives from here on wakes the wait that may follow the answer.
         self._woken = holdings.waiters[self._owner] = anyio.Event()
         self._holdings = holdings
-        self._sent = time.monotonic()
+        self._sent = anyio.current_time()
         self._state = _State.ASKED
         try:
-            # An answer may grant the lock to a caller cancelled meanwhile, which must then release it.
-            with anyio.CancelScope(shield=True):
+            # An answer may grant the lock to a caller cancelled meanwhile, which must then release it; only the
+            # deadline of an acquisition without a wait cuts the request short, leaving its outcome unknown.
+            with anyio.CancelScope(shield=True, deadline=self._deadline or math.inf) as request:
                 result = outcome(await operate(self._locks._rpc, holdings.session, instance, LockOperation.ACQUIRE))
         except (AuthError, UnsupportedError):
             self._state = before
             raise
+        if request.cancelled_caught:
+            raise UnavailableError(f"Lock {self._key} got no answer within {self._locks._timeout} s")
         if holdings.ended:
             # The server undid, with the session, whatever it answered; a client that closed takes no lease either.
             raise UnavailableError(f"The session that asked for lock {self._key} ended")

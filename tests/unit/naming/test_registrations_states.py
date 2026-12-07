@@ -1,7 +1,6 @@
 """Registrations under any sequence of overlapping blocks, failures, held requests, session changes and waits."""
 
 import anyio
-import pytest
 from hypothesis import strategies as st
 from hypothesis.stateful import Bundle, consumes, invariant, precondition, rule
 from support.fake_rpc import FakeRpc
@@ -64,8 +63,6 @@ class RegistrationsMachine(AsyncMachine):
     """
 
     blocks = Bundle("blocks")
-    # Whether to pass over the bug that the test at the end of this module pins, until it is fixed.
-    lenient = True
 
     def __init__(self) -> None:
         super().__init__()
@@ -73,7 +70,6 @@ class RegistrationsMachine(AsyncMachine):
         self.followed: dict[str, anyio.Event] = {}
         # The services that the pinned bug may leave on a session: a block left them by an exception while no
         # session was there, and a request then waiting for one may register them on the next.
-        self.unmarked: set[ServiceKey] = set()
         self.opened: list[_Block] = []
         self.how = "well"
         self.held: list[anyio.Event] = []
@@ -132,10 +128,7 @@ class RegistrationsMachine(AsyncMachine):
             self.server[session.id] = {}
             self.followed[session.id] = anyio.Event()
 
-        waiting = {block.key for block in self.opened if block.state in ("entering", "leaving")}
         self.run(connect())
-        # A session that no request waited for holds only what it was sent since.
-        self.unmarked &= waiting
 
     @precondition(lambda self: self.fake.session is not None)
     @rule()
@@ -167,9 +160,7 @@ class RegistrationsMachine(AsyncMachine):
             if block.state in ("entering", "inside"):
                 for instance in map(_sent, block.instances):
                     union.setdefault(block.key, {})[_identity(instance)] = instance
-        holds = {key: held for key, held in self.server[session.id].items() if key not in self.unmarked}
-        for key in self.unmarked:
-            union.pop(key, None)
+        holds = dict(self.server[session.id])
         assert {key: {_identity(instance): instance for instance in held} for key, held in holds.items()} == union
         assert all(len(holds[key]) == len(union[key]) for key in holds), f"An instance is held twice: {holds}"
 
@@ -182,7 +173,6 @@ class RegistrationsMachine(AsyncMachine):
             await each_session(rpc, follow)
 
     async def _hold(self, block: _Block) -> None:
-        normally = False
         try:
             with block.scope:
                 async with self.registrations.register(block.key, block.instances):
@@ -190,7 +180,6 @@ class RegistrationsMachine(AsyncMachine):
                     await block.leave.wait()
                     if block.how == "by an exception":
                         raise _Left
-                normally = True
         except _Left:
             pass
         except NacosError as exc:
@@ -199,8 +188,6 @@ class RegistrationsMachine(AsyncMachine):
                 self.problem(f"A block of {block.key.service} got {exc!r} after it had entered")
         finally:
             block.state = "out"
-            if self.lenient and not normally and self.fake.session is None:
-                self.unmarked.add(block.key)
 
     async def _instance(self, request: wire.InstanceRequest) -> Response | NacosError:
         instances = [] if request.type == "deregisterInstance" or request.instance is None else [request.instance]
@@ -243,18 +230,8 @@ RegistrationsMachine.TestCase.settings = STATEFUL
 TestRegistrations = RegistrationsMachine.TestCase
 
 
-class _Strict(RegistrationsMachine):
-    lenient = False
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason="Reconciler.serve drops the marks made before it starts, while a request sent before may still reach its "
-    "session: the update of a block that left while disconnected, waiting for a session with the union it read, "
-    "registers on the next session the instances of a block that left by an exception meanwhile, for good",
-)
 def test_the_last_block_that_leaves_by_an_exception_while_disconnected_leaves_nothing_on_the_next_session() -> None:
-    state = _Strict()
+    state = RegistrationsMachine()
     try:
         instance = Instance(ip="10.0.0.1", port=1)
         state.connect()

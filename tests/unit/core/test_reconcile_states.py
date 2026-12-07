@@ -9,7 +9,7 @@ from hypothesis.stateful import initialize, invariant, precondition, rule
 from support.fake_rpc import FakeRpc
 from support.stateful import STATEFUL, AsyncMachine
 
-from asyncnacos.core.reconcile import Reconciler
+from asyncnacos.core.reconcile import RESYNC, Reconciler
 from asyncnacos.core.sessions import each_session
 from asyncnacos.exceptions import NacosError, ServerError, UnavailableError
 from asyncnacos.transport.rpc import Session
@@ -22,7 +22,6 @@ _CHECK = "the check"
 _TARGETS = _KEYS | st.just(_CHECK)
 # Delays that the clock holds exactly, so that a retry is due at a time the machine can name.
 _BACKOFF = Backoff(initial=1, maximum=4, jitter=0)
-_RESYNC = 8.0
 
 
 class ReconcilerMachine(AsyncMachine):
@@ -45,19 +44,19 @@ class ReconcilerMachine(AsyncMachine):
         self.behind: set[int | str] = set()
         self.resync: float | None = None
 
-    @initialize(check=st.booleans(), resync=st.sampled_from([None, _RESYNC]))
-    def start(self, check: bool, resync: float | None) -> None:
-        self.run(self._start(check, resync))
+    @initialize(check=st.booleans(), refresh=st.booleans())
+    def start(self, check: bool, refresh: bool) -> None:
+        self.run(self._start(check, refresh))
 
-    async def _start(self, check: bool, resync: float | None) -> None:
+    async def _start(self, check: bool, refresh: bool) -> None:
         self.fake = FakeRpc()
-        self.resync = resync
+        self.resync = RESYNC if refresh else None
         self.reconciler = Reconciler(
             self._sync,
             self.wanted,
             action="sync",
             backoff=_BACKOFF,
-            resync=resync,
+            refresh=refresh,
             check=self._check if check else None,
         )
         self.spawn(each_session, self.fake, self.reconciler.serve)
@@ -79,9 +78,9 @@ class ReconcilerMachine(AsyncMachine):
 
     @rule(key=_KEYS)
     def send(self, key: int) -> None:
-        """An owner changes what is wanted of `key` and sends it itself, holding the lock of the key.
+        """An owner changes what is wanted of `key` and sends it itself inside `changing(key)`.
 
-        So a block that registers does. The machine never holds such a request, and one that fails leaves the key
+        So a block that registers does. The machine never holds such a request, and `changing` leaves one that fails
         to the reconciler.
         """
         self.changes += 1
@@ -139,7 +138,7 @@ class ReconcilerMachine(AsyncMachine):
 
         self.run(drop())
 
-    @rule(seconds=st.sampled_from([0.5, 1.0, 2.0, 4.0, 8.0]))
+    @rule(seconds=st.sampled_from([0.5, 1.0, 2.0, 4.0, RESYNC]))
     def wait(self, seconds: float) -> None:
         self.advance(seconds)
 
@@ -191,7 +190,7 @@ class ReconcilerMachine(AsyncMachine):
 
     async def _send(self, key: int) -> None:
         try:
-            async with self.reconciler.locked(key):
+            async with self.reconciler.changing(key):
                 await anyio.lowlevel.checkpoint()
                 session = self.fake.session
                 if session is None:
@@ -203,7 +202,7 @@ class ReconcilerMachine(AsyncMachine):
                 if error == "lost":
                     raise _error(error)
         except NacosError:
-            self.reconciler.mark(key)
+            pass
 
     def _take(self, session: Session, key: int, value: int | None) -> None:
         """Make `session` hold `value` of `key`, which must not be older than what it holds."""

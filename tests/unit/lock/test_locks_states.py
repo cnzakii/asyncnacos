@@ -5,7 +5,6 @@ from contextvars import ContextVar
 from typing import Any
 
 import anyio
-import pytest
 from hypothesis import settings
 from hypothesis import strategies as st
 from hypothesis.stateful import Bundle, initialize, invariant, precondition, rule
@@ -99,8 +98,6 @@ class LocksMachine(AsyncMachine):
     """
 
     attempts = Bundle("attempts")
-    # Whether to pass over the bugs that the tests at the end of this module pin, until they are fixed.
-    lenient = True
 
     def __init__(self) -> None:
         super().__init__()
@@ -113,6 +110,13 @@ class LocksMachine(AsyncMachine):
         # that they no longer do.
         self.granted: dict[str, str] = {}
         self.told: set[str] = set()
+        # The session that each owner sent an acquisition on, and the owners whose answer reached the client: an
+        # owner whose answer did not may hold the lock unknown to the client, which then releases it to be sure.
+        self.asked: dict[str, str] = {}
+        self.answered: set[str] = set()
+        # The owners with a renewal whose answer has not reached the client: it may yet give the lock its TTL again,
+        # so the client releases it after the TTL ran out too.
+        self.renewing: set[str] = set()
         # The owners whose lock the server freed without telling: when its TTL ran out, or earlier by `expire`.
         self.outlived: set[str] = set()
         self.freed: dict[str, float] = {}
@@ -280,14 +284,14 @@ class LocksMachine(AsyncMachine):
         """So at most one owner holds a lock, but for a client that cannot know yet that the server freed its own."""
         self._expire()
         for attempt in self._with_a_lease():
-            held = attempt.lease.held and not self._unrenewed(attempt)
+            held = attempt.lease.held
             if held and self.server.holders.get(attempt.key) != attempt.owner:
                 known_by = self.freed.get(attempt.owner or "", -math.inf) + attempt.ttl
                 assert self.now < known_by, f"{attempt.lease!r} is not held on the server"
 
     @invariant()
     def a_lease_that_is_no_longer_held_is_never_held_again(self) -> None:
-        """Whether it was released or lost shows in its `release`, which raises for a lost one alone, and once."""
+        """Whether it was released or lost shows in its `release`, which raises for a lost one, on every call."""
         for attempt in self._with_a_lease():
             assert attempt.was_held or not attempt.lease.held, f"{attempt.lease!r} is held again"
             attempt.was_held = attempt.lease.held
@@ -327,10 +331,6 @@ class LocksMachine(AsyncMachine):
             self.loop.call_soon(attempt.leave.set)
         super().teardown()
 
-    def _unrenewed(self, attempt: _Attempt) -> bool:
-        """Whether a pinned bug leaves the lease of `attempt` alone: a block cancelled from outside, whose body stays."""
-        return self.lenient and attempt.entry in _BLOCKS and attempt.shielded and attempt.scope.cancel_called
-
     def _with_a_lease(self) -> list[Any]:
         return [attempt for attempt in self.everything if attempt.lease is not None]
 
@@ -369,9 +369,6 @@ class LocksMachine(AsyncMachine):
                             await self._body(attempt)
         except _Left:
             pass
-        except anyio.BrokenResourceError:
-            if not self.lenient:
-                raise
         except LockLostError:
             if attempt.lease is None or attempt.lease.held:
                 self.problem(f"The block of {attempt.key} raised LockLostError for a lease that is held")
@@ -395,24 +392,22 @@ class LocksMachine(AsyncMachine):
             raise _Left
 
     async def _release(self, attempt: _Attempt, lease: Lease, cancelled: bool) -> None:
-        first, held = not attempt.released, lease.held
-        attempt.released = True
+        released, held = attempt.released, lease.held
+        # Releasing a held lease releases it, even when the call is cancelled or the server refuses it.
+        attempt.released = released or held
         with anyio.CancelScope() as scope:
             if cancelled:
                 scope.cancel()
             try:
                 await lease.release()
-            except anyio.BrokenResourceError:
-                if not self.lenient:
-                    raise
             except LockLostError:
-                # Only the first release may raise: of a lost lease, or of a lock that the server freed without
-                # telling, whose release it refuses.
-                if not first or (held and attempt.owner not in self.freed):
-                    self.problem(f"The release of {lease!r} raised LockLostError: first {first}, held {held}")
+                # A lost lease raises on every release; a held one only when the server freed its lock without
+                # telling, and refuses the release; a released one never.
+                if released or (held and attempt.owner not in self.freed):
+                    self.problem(f"The release of {lease!r} raised LockLostError: released {released}, held {held}")
             else:
-                if first and not held:
-                    self.problem(f"The first release of {lease!r}, which was lost, raised nothing")
+                if not released and not held:
+                    self.problem(f"A release of {lease!r}, which was lost, raised nothing")
 
     def _expire(self) -> None:
         """Free the locks whose TTL ran out, as the server does, which the fake leaves to its user."""
@@ -435,7 +430,15 @@ class LocksMachine(AsyncMachine):
             self.problem("An acquisition was sent from a task that its caller did not start: whose owner is it?")
         elif operation is _ACQUIRE and attempt is not None:
             attempt.owner, attempt.asked = owner, self.now
-        if operation in (_RELEASE, _RENEW):
+        if operation is _ACQUIRE:
+            # What is unknown is the outcome of the latest acquisition of the owner, such as a poll of a waiter.
+            self.asked[owner] = session
+            self.answered.discard(owner)
+        if operation is _RENEW:
+            self.renewing.add(owner)
+        if operation is _RELEASE and self.granted.get(owner) is None and self._unknown(owner, session):
+            pass
+        elif operation in (_RELEASE, _RENEW):
             self._must_hold(operation, key, owner, session)
         if operation is _CANCEL_WAIT and operation in self.failing:
             self.excused.add(owner)
@@ -450,9 +453,17 @@ class LocksMachine(AsyncMachine):
         self._expire()
         response = await self.server.operate(request)
         self._note(operation, instance, session, response, told=error != "lost")
+        if operation is _ACQUIRE and error != "lost":
+            self.answered.add(owner)
+        if operation is _RENEW and error != "lost":
+            self.renewing.discard(owner)
         if error == "lost":
             await anyio.sleep_forever()
         return response
+
+    def _unknown(self, owner: str, session: str) -> bool:
+        """Whether `owner` sent an acquisition on `session` whose answer never reached the client."""
+        return self.asked.get(owner) == session and owner not in self.answered
 
     def _must_hold(self, operation: LockOperation, key: str, owner: str, session: str) -> None:
         """Note a problem unless the client may believe that `owner` holds its lock on `session`."""
@@ -460,7 +471,7 @@ class LocksMachine(AsyncMachine):
             self.problem(f"{operation} of {key} for an owner that never had it on {session}")
         elif owner in self.told:
             self.problem(f"{operation} of {key} after the server said that its owner no longer holds it")
-        elif owner in self.outlived and not any(self._unrenewed(a) for a in self.everything if a.owner == owner):
+        elif owner in self.outlived and not (operation is _RELEASE and owner in self.renewing):
             self.problem(f"{operation} of {key} after its TTL ran out")
 
     def _note(
@@ -491,17 +502,8 @@ LocksMachine.TestCase.settings = settings(STATEFUL, max_examples=max(STATEFUL.ma
 TestLocks = LocksMachine.TestCase
 
 
-class _Strict(LocksMachine):
-    lenient = False
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason="Holdings.clean_up raises anyio.BrokenResourceError while the task that serves the holdings stops: "
-    "an acquisition that was cancelled with its request on the way raises it when its session then ends",
-)
 def test_a_cancelled_acquisition_whose_session_ends_before_its_request_is_answered_ends_by_its_cancellation() -> None:
-    state = _Strict()
+    state = LocksMachine()
     try:
         state.answer(operation=_ACQUIRE, how="held")
         waiting = state.attempt(entry="acquire", key="a", ttl=3.0, renew=True, timeout=None, shielded=False)
@@ -511,14 +513,8 @@ def test_a_cancelled_acquisition_whose_session_ends_before_its_request_is_answer
         state.teardown()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="The task that keeps the lease of a lock block is cancelled with the scope around the block: a body "
-    "shielded from that cancellation runs on with a lease that is neither renewed nor lost, and says held after "
-    "the server freed the lock",
-)
 def test_a_block_cancelled_from_outside_whose_body_runs_on_does_not_hold_its_lease_beyond_its_ttl() -> None:
-    state = _Strict()
+    state = LocksMachine()
     try:
         block = state.attempt(entry="lock", key="a", ttl=3.0, renew=True, timeout=None, shielded=True)
         state.finish(attempt=block, how="by a cancellation")
