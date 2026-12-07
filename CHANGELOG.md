@@ -57,10 +57,27 @@ User-visible changes to asyncnacos are recorded here.
   is retried when the connection drops under it, instead of being dropped.
 - `try_lock` raises `UnavailableError` once the timeout of the client has
   passed, instead of trying for ever while every connection drops.
-- A waiting `lock` that fails with an error of the server leaves the queue of
-  the server, instead of blocking the lock until its wait time runs out.
-- A background release that the server refuses is logged once and no longer
-  holds back the releases of other locks for up to 30 minutes.
+- A request for a lock that gets no answer within the timeout, or that the
+  server answers with an error, no longer leaves the lock granted to nobody
+  until its TTL runs out, or its place in the queue taken: the client has the
+  server release both in the background, and after no answer asks again as a
+  new owner, where it stopped waiting for another connection before.
+- A background release, or leaving of the queue, is retried after an error of
+  the server as well, until the lock would have expired counted from the last
+  renewal sent; only a refused permission ends it, logged once. None holds
+  back the release of another lock.
+- A lease whose renewals got no answer until its TTL ran out is released in the
+  background, since one of them may have reached the server.
+- `Lease.held` turns false once the TTL has passed since the last successful
+  renewal, also while the event loop cannot run, and `Lease.release` then
+  raises `LockLostError`; any thread may read `held`.
+- `Lease.release` raises `LockLostError` each time it is called on a lost
+  lease, not only the first time.
+- A `lock` or `try_lock` block that is cancelled from outside while its body
+  is shielded stays renewed until the body ends, and loses its lease when the
+  lock is lost, instead of staying `held` after the server freed the lock.
+- Cancelling a waiting acquisition while its connection closes no longer
+  raises `BrokenResourceError`.
 - Blocking API: Ctrl+C while a lock or watch is being opened closes it, instead
   of leaving the lock held until the client closes; an iteration whose body is
   running while another thread closes the client ends, instead of raising

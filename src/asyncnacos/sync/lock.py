@@ -31,7 +31,7 @@ class SyncLease:
 
     @property
     def held(self) -> bool:
-        """Whether the client still holds the lock: true until the lease is released or lost.
+        """Whether the client still holds the lock: true until the lease is released or lost, or its TTL runs out.
 
         It says what the client knows, which is behind the server by up to the TTL when the connection is cut.
         """
@@ -41,7 +41,8 @@ class SyncLease:
         """Release the lock and stop renewing it; calling again, or leaving the block afterwards, does nothing.
 
         Raises:
-            LockLostError: The lease was lost before; the server may have given the lock to another owner.
+            LockLostError: The lease was lost before, on every call; the server may have given the lock to
+                another owner.
         """
         self._portal.call(self._lease.release)
 
@@ -104,7 +105,7 @@ class SyncLockClient:
         Args:
             key: The name of the lock, not empty.
             ttl: Seconds that the server keeps the lock after the acquisition and after each renewal, at most
-                1800; see `asyncnacos.lock.LockClient.lock`.
+                1800 and within the limit of the server; see `asyncnacos.lock.LockClient.lock`.
             renew: Whether to renew the lease while the block runs. When false, the lease is lost once `ttl`
                 passes after the acquisition, if the block still runs.
             timeout: The most seconds to wait for the lock, or None (the default) to wait for as long as it takes.
@@ -114,10 +115,10 @@ class SyncLockClient:
             TimeoutError: On entering, the lock was not acquired within `timeout`; the client leaves the queue of
                 the server in the background.
             UnsupportedError: On entering, the server has no locks, or not those of Nacos 3.3.
-            UnavailableError: On entering, no server answered within the timeout of the client, or the client
+            UnavailableError: On entering, no server was connected for the timeout of the client, or the client
                 closed while the acquisition waited.
             AuthError: On entering, the server refused the permission.
-            ServerError: On entering, the server answered with another failure.
+            ServerError: On entering, the server answered with another failure, which is not tried again.
             LockLostError: On leaving, the lease was lost while the block ran; the message gives the reason. An
                 exception of the body propagates instead.
         """
@@ -159,7 +160,7 @@ class SyncLockClient:
         Args:
             key: The name of the lock, not empty.
             ttl: Seconds that the server keeps the lock after the acquisition and after each renewal, at most
-                1800; see `asyncnacos.lock.LockClient.lock`.
+                1800 and within the limit of the server; see `asyncnacos.lock.LockClient.lock`.
             renew: Whether to renew the lease until it is released. When false, the lease is lost once `ttl`
                 passes after the acquisition.
             timeout: The most seconds to wait for the lock, or None (the default) to wait for as long as it takes.
@@ -172,7 +173,7 @@ class SyncLockClient:
             TimeoutError: The lock was not acquired within `timeout`; the client leaves the queue of the server
                 in the background.
             UnsupportedError: The server has no locks, or not those of Nacos 3.3.
-            UnavailableError: No server answered within the timeout of the client, or the client closed while
+            UnavailableError: No server was connected for the timeout of the client, or the client closed while
                 the acquisition waited.
             AuthError: The server refused the permission.
             ServerError: The server answered with another failure.

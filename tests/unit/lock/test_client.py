@@ -263,6 +263,20 @@ async def test_a_grant_answered_after_locks_closed_raises_unavailable_instead_of
     assert [str(error) for error in errors] == ["The client closed while waiting for lock k"]
 
 
+@pytest.mark.parametrize("entry", ["lock", "try_lock", "acquire", "try_acquire"])
+async def test_an_acquisition_after_locks_closed_raises_unavailable_without_sending(entry: str) -> None:
+    fake, _ = connected()
+
+    with anyio.fail_after(5):
+        async with fake.open(_unanswered) as rpc:
+            async with Locks(rpc, timeout=1.0, backoff=_FAST) as locks:
+                pass
+            with pytest.raises(UnavailableError, match=r"No server was ready within 1\.0 s"):
+                await _acquire(locks, entry)
+
+    assert fake.sent == []
+
+
 async def test_a_cancelled_wait_leaves_the_queue_in_the_background_without_releasing() -> None:
     fake, server = connected()
     server.holders["k"] = "other"
@@ -284,6 +298,25 @@ async def test_a_cancelled_wait_leaves_the_queue_in_the_background_without_relea
         [],
         False,
     )
+
+
+@pytest.mark.parametrize("first", ["cancelled", "ended"])
+async def test_a_wait_cancelled_while_its_session_ends_raises_nothing_and_sends_nothing(first: str) -> None:
+    fake, server = connected()
+    server.holders["k"] = "other"
+
+    with anyio.fail_after(5):
+        async with open_locks(fake) as locks:
+            async with anyio.create_task_group() as task_group:
+                task_group.start_soon(locks.acquire, "k", 30.0)
+                await fake.requested(LockOperationRequest, 2)
+                # Both in one turn of the event loop: the waiter leaves the queue of a session that is ending.
+                steps = [task_group.cancel_scope.cancel, server.close_connection]
+                for step in steps if first == "cancelled" else reversed(steps):
+                    step()
+            await wait_all_tasks_blocked()
+
+    assert (server.operations, server.queues) == ([_ACQUIRE, _ACQUIRE], {"k": []})
 
 
 async def test_a_wait_past_the_timeout_raises_timeout_error_and_leaves_the_queue() -> None:
@@ -330,16 +363,16 @@ async def test_the_timeout_limits_the_wait_alone_never_the_block() -> None:
 
 
 @pytest.mark.parametrize(
-    ("free", "answered", "operations", "holders"),
+    ("free", "answered", "operations", "holders", "strays"),
     [
-        pytest.param(True, True, [_ACQUIRE] * 3 + [_RELEASE], {}, id="granted"),
-        pytest.param(False, True, [_ACQUIRE] * 3 + [_CANCEL_WAIT], {"k": "other"}, id="queued"),
-        # Without an answer, the waiter may still be in the queue that it joined before.
-        pytest.param(False, False, [_ACQUIRE] * 3 + [_CANCEL_WAIT], {"k": "other"}, id="unanswered"),
+        pytest.param(True, True, [_ACQUIRE] * 3 + [_RELEASE], {}, 0, id="granted"),
+        pytest.param(False, True, [_ACQUIRE] * 3 + [_CANCEL_WAIT], {"k": "other"}, 0, id="queued"),
+        # Without an answer, the server may have granted the lock, or kept the waiter in the queue.
+        pytest.param(False, False, [_ACQUIRE] * 3 + [_RELEASE, _CANCEL_WAIT], {"k": "other"}, 1, id="unanswered"),
     ],
 )
 async def test_a_waiter_cancelled_during_an_acquisition_undoes_what_the_answer_leaves(
-    free: bool, answered: bool, operations: list[LockOperation], holders: dict[str, str]
+    free: bool, answered: bool, operations: list[LockOperation], holders: dict[str, str], strays: int
 ) -> None:
     fake, server = connected()
     server.holders["k"] = "other"
@@ -361,10 +394,12 @@ async def test_a_waiter_cancelled_during_an_acquisition_undoes_what_the_answer_l
             await fake.requested(LockOperationRequest, len(operations))
             await wait_all_tasks_blocked()
 
-    assert (server.operations, server.holders, server.strays) == (operations, holders, [])
+    assert (server.operations, server.holders, server.queues) == (operations, holders, {"k": []})
+    # The release of a lock that the server did not grant changes nothing.
+    assert server.strays == _owners(fake)[:strays]
 
 
-async def test_a_poll_that_the_server_fails_leaves_the_queue_that_the_waiter_joined() -> None:
+async def test_a_poll_that_the_server_fails_raises_and_undoes_what_the_server_may_hold() -> None:
     fake, server = connected()
     server.holders["k"] = "other"
 
@@ -381,10 +416,68 @@ async def test_a_poll_that_the_server_fails_leaves_the_queue_that_the_waiter_joi
             with pytest.raises(ServerError, match="boom"):
                 async with locks.lock("k", ttl=30.0):
                     pytest.fail("the lock was held")
-            await fake.requested(LockOperationRequest, 4)
+            await fake.requested(LockOperationRequest, 5)
             await wait_all_tasks_blocked()
 
-    assert (_operations(fake), server.queues) == ([_ACQUIRE] * 3 + [_CANCEL_WAIT], {"k": []})
+    # The server may have failed after it granted the lock, so the lock is released as well.
+    assert (_operations(fake), server.queues) == ([_ACQUIRE] * 3 + [_RELEASE, _CANCEL_WAIT], {"k": []})
+
+
+@pytest.mark.parametrize("entry", ["lock", "try_lock", "acquire", "try_acquire"])
+async def test_an_acquisition_that_the_server_fails_after_granting_it_raises_and_releases_the_lock(entry: str) -> None:
+    fake, server = connected()
+
+    async def grant_then_fail(request: LockOperationRequest) -> Response | ServerError:
+        response = await server.operate(request)
+        # As a Raft write that timed out after the server applied it.
+        return ServerError("boom", code=500) if request.lock_operation_enum is _ACQUIRE else response
+
+    fake.answer(LockOperationRequest, grant_then_fail)
+
+    with anyio.fail_after(5):
+        async with open_locks(fake) as locks:
+            with pytest.raises(ServerError, match="boom"):
+                await _acquire(locks, entry)
+            held = dict(server.holders)
+            await fake.requested(LockOperationRequest, 2)
+            await wait_all_tasks_blocked()
+
+    assert (list(held), server.holders, server.strays, _operations(fake)[:2]) == (["k"], {}, [], [_ACQUIRE, _RELEASE])
+
+
+@pytest.mark.parametrize("entry", ["lock", "try_lock", "acquire", "try_acquire"])
+async def test_an_acquisition_without_an_answer_is_released_and_tried_again_as_a_new_owner_on_its_session(
+    entry: str,
+) -> None:
+    fake, server = connected()
+
+    async def grant_once_without_an_answer(request: LockOperationRequest) -> Response:
+        response = await server.operate(request)
+        if len(fake.sent) == 1:
+            await anyio.sleep_forever()
+        return response
+
+    fake.answer(LockOperationRequest, grant_once_without_an_answer)
+
+    with anyio.fail_after(5):
+        async with open_locks(fake) as locks:
+            lease = await _acquire(locks, entry)
+            # A lease that no block held is still to release.
+            if lease is not None and lease.held:
+                await lease.release()
+            await wait_all_tasks_blocked()
+
+    first, second = dict.fromkeys(_owners(fake))
+    steps = [
+        (operation, owner)
+        for operation, owner in zip(_operations(fake), _owners(fake), strict=True)
+        if operation is not _CANCEL_WAIT
+    ]
+    # The server granted the lock to the first owner, whose request timed out on a session that stays open; the
+    # release of that owner, which is no stray, lets the second one acquire the lock.
+    assert steps == [(_ACQUIRE, first), (_RELEASE, first), (_ACQUIRE, second), (_RELEASE, second)]
+    assert (lease is not None, server.holders, server.strays) == (True, {}, [])
+    assert {item.session for item in fake.sent} == {"session-1"}
 
 
 @pytest.mark.parametrize("entry", ["try_lock", "try_acquire"])
@@ -445,7 +538,9 @@ async def test_an_acquisition_whose_session_changes_before_the_answer_is_held_on
         (_ACQUIRE, "session-2"),
         (_RELEASE, "session-2"),
     ]
-    assert (held, server.holders, server.strays) == ({"k": _owners(fake)[0]}, {}, [])
+    # The request that lost its session may have reached the server, so the acquisition goes on as a new owner.
+    assert (held, server.holders, server.strays) == ({"k": _owners(fake)[1]}, {}, [])
+    assert _owners(fake)[0] != _owners(fake)[1]
 
 
 async def test_lock_raises_unsupported_on_a_server_without_locks() -> None:

@@ -153,7 +153,7 @@ def test_losing_an_acquired_lease_turns_held_false_and_its_release_raises_lock_l
         with pytest.raises(LockLostError, match="Lock k was lost: the server says"):
             lease.release()
 
-    assert (repr(lease), _RELEASE in locks.operations) == ("SyncLease('k', released)", False)
+    assert (repr(lease), _RELEASE in locks.operations) == ("SyncLease('k', lost)", False)
 
 
 def test_an_acquire_past_its_timeout_raises_timeout_error(nacos: FakeNacos) -> None:
