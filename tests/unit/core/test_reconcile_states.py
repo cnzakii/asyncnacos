@@ -43,6 +43,9 @@ class ReconcilerMachine(AsyncMachine):
         # The keys that a failure, a held sync or an unnoticed loss may keep from what is wanted, until their retry.
         self.behind: set[int | str] = set()
         self.resync: float | None = None
+        # Whether a sync raised UnavailableError, as when no server answers: the reconciler then waits for a backoff
+        # of its own before the next sync of any key, which a wait of the longest backoff outlasts.
+        self.paused = False
 
     @initialize(check=st.booleans(), refresh=st.booleans())
     def start(self, check: bool, refresh: bool) -> None:
@@ -141,6 +144,8 @@ class ReconcilerMachine(AsyncMachine):
     @rule(seconds=st.sampled_from([0.5, 1.0, 2.0, 4.0, RESYNC]))
     def wait(self, seconds: float) -> None:
         self.advance(seconds)
+        if seconds >= _BACKOFF.maximum:
+            self.paused = False
 
     @rule()
     def quiesce(self) -> None:
@@ -148,6 +153,7 @@ class ReconcilerMachine(AsyncMachine):
         for what in list(self.failing):
             self.answer(what, "well")
         self.advance(max(_BACKOFF.maximum, self.resync or 0))
+        self.paused = False
         self.behind.clear()
 
     @invariant()
@@ -163,7 +169,7 @@ class ReconcilerMachine(AsyncMachine):
             assert {key: holds.get(key) for key in due} == {key: self.wanted.get(key) for key in due}
 
     def _round_may_end_early(self) -> bool:
-        return _CHECK in self.failing or not set(self.failing.values()) <= {"refused"}
+        return self.paused or _CHECK in self.failing or not set(self.failing.values()) <= {"refused"}
 
     def _mark(self, key: int) -> None:
         """Mark `key`, which is synced before anything else happens unless it fails or its round may end early."""
@@ -180,6 +186,8 @@ class ReconcilerMachine(AsyncMachine):
         if (held := self.held.get(key)) is not None:
             await held.wait()
         error = self.failing.get(key)
+        # "down" and "lost" both raise UnavailableError.
+        self.paused = self.paused or error in ("down", "lost")
         if error in ("refused", "down"):
             raise _error(error)
         if session is not self.fake.session:
