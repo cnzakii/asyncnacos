@@ -1,14 +1,14 @@
 """Subscriptions, the services that subscriptions follow, and the reads and filters of service instances."""
 
 import logging
-from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import aclosing, asynccontextmanager
 from functools import partial
 from typing import NoReturn
 
 import msgspec
 
-from asyncnacos.core.failover import Followed, close_all, follow_failover
+from asyncnacos.core.failover import Followed, close_all, follow_failover, server_value
 from asyncnacos.core.local import LocalData
 from asyncnacos.core.shared import SharedEntries
 from asyncnacos.protocol import Resource
@@ -168,38 +168,28 @@ class _Subscribing:
     def create(self, key: ServiceKey) -> _Subscribed:
         return _Subscribed(ServiceInfo(service=key.service, group=key.group))
 
-    async def open(self, key: ServiceKey, value: _Subscribed) -> None:
+    async def open(self, key: ServiceKey, value: _Subscribed, settled: Callable[[], Awaitable[None]]) -> None:
         stored = local_key(self._namespace, key)
         value.failover = await self._local.failover(stored)
         if value.failover is None:
-            info = await self._local.fetch(stored, partial(self._subscribe, key, value))
+            info = await self._local.fetch(stored, partial(server_value, value, settled))
             if not value.known:
                 value.stand_in = info
         value.publish()
 
-    async def close(self, key: ServiceKey, value: _Subscribed) -> None:
-        await self._request(key, subscribe=False)
-
     async def sync(self, session: Session, key: ServiceKey, value: _Subscribed | None) -> None:
         """Subscribe to a followed service again, taking its value, or unsubscribe from it once unfollowed."""
-        if value is None:
-            await self._request(key, subscribe=False)
-        else:
-            self._local.remember(local_key(self._namespace, key), await self._subscribe(key, value))
-
-    async def _subscribe(self, key: ServiceKey, value: _Subscribed) -> ServiceInfo:
-        response = await self._request(key, subscribe=True)
-        return value.apply(service_info(key, response.service_info))
-
-    async def _request(self, key: ServiceKey, *, subscribe: bool) -> wire.SubscribeServiceResponse:
         request = wire.SubscribeServiceRequest(
             namespace=self._namespace,
             service_name=key.service,
             group_name=key.group,
-            subscribe=subscribe,
+            subscribe=value is not None,
             clusters="",
         )
-        return await self._rpc.request(request, resource=_resource(self._namespace, key))
+        response = await self._rpc.request(request, resource=_resource(self._namespace, key), session=session)
+        if value is not None:
+            held = value.apply(service_info(key, response.service_info))
+            self._local.remember(local_key(self._namespace, key), held)
 
 
 class Subscriptions:
@@ -234,7 +224,8 @@ class Subscriptions:
             local: The failover and snapshot data of the services.
             namespace: The namespace of the requests, `public` for the public one.
             backoff: The delays between failed subscriptions in the background.
-            timeout: Seconds that the end of the last subscription of a service waits for the unsubscription.
+            timeout: Seconds that the first subscription of a service waits for the server, and the end of the
+                last one for the unsubscription.
             failover_interval: Seconds between reads of the failover data of the followed services.
         """
         self._rpc = rpc
@@ -244,6 +235,7 @@ class Subscriptions:
         self._shared = SharedEntries(
             _Subscribing(rpc, local, namespace=namespace),
             action="subscribe to the followed services",
+            release="unsubscribe from the services",
             backoff=backoff,
             timeout=timeout,
         )
@@ -259,8 +251,6 @@ class Subscriptions:
     ) -> AsyncGenerator[AsyncIterator[ServiceInfo]]:
         """Follow `key` while the block runs; see `NamingClient.subscribe`."""
         async with self._shared.join(key) as subscribed, aclosing(_follow(subscribed.values, clusters, where)) as infos:
-            if not subscribed.known:
-                self._shared.mark(key)
             yield infos
 
     async def read(self, key: ServiceKey) -> ServiceInfo:
@@ -287,11 +277,11 @@ class Subscriptions:
         held = subscribed.apply(service_info(key, request.service_info))
         self._local.remember(local_key(self._namespace, key), held)
 
-    async def serve(self, session: Session) -> NoReturn:
+    async def serve(self, session: Session) -> None:
         """Subscribe to the followed services on `session` until cancelled."""
         for subscribed in self._shared.values():
             subscribed.rebase = True
-        return await self._shared.serve(session)
+        await self._shared.serve(session)
 
     async def follow_failover(self) -> NoReturn:
         """Read the failover data of the followed services every `failover_interval` seconds until cancelled."""

@@ -245,9 +245,9 @@ class ConfigClient:
         Raises:
             ValueError: `data_id`, `group` or `content` is invalid.
             ConflictError: The stored content no longer has the MD5 `cas_md5`.
-            UnavailableError: No server answered. With `cas_md5`, also when the connection failed after the
-                publish was sent: the outcome is then unknown, and reading the configuration tells whether it
-                was written.
+            UnavailableError: No server answered. With `cas_md5`, as UnansweredError when the connection failed
+                after the publish was sent: the outcome is then unknown, and reading the configuration tells
+                whether it was written.
             AuthError: The server refused the permission.
             ServerError: The server answered with another failure.
         """
@@ -280,8 +280,9 @@ class ConfigClient:
         None while the configuration does not exist. Failover data of the key wins over the server; a change to
         it is seen within 5 seconds, and deleting it returns the iteration to the server value, or keeps the
         failover value until the server has sent one. A reader that falls behind skips to the latest value.
-        Watches of one key share one listen on the server, which leaving the last of them normally stops. The
-        iteration ends when the client closes.
+        Watches of one key share one listen on the server, which the first of them waits for on entering, with
+        its first read, and which leaving the last of them normally stops. The iteration ends when the client
+        closes.
 
         Args:
             data_id: The data id.
@@ -289,9 +290,11 @@ class ConfigClient:
 
         Raises:
             ValueError: `data_id` or `group` is invalid, on calling.
-            UnavailableError: On entering, no server answered and there is no snapshot of the key.
+            UnavailableError: On entering, no server answered within the timeout and there is no snapshot of the
+                key.
             AuthError: On entering, the server refused the permission, whether or not there is a snapshot.
-            ServerError: On entering, the server answered with another failure and there is no snapshot of the key.
+            ServerError: On entering, the server refused to listen to the key or to read it, and there is no
+                snapshot of the key.
         """
         return self._opened.watches.watch(_key(data_id, group))
 

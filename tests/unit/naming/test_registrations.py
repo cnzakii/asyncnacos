@@ -275,14 +275,15 @@ async def test_a_registration_whose_first_session_closed_at_once_is_replayed_on_
             await fake.requested(wire.InstanceRequest)
             fake.drop()
             server.held.set()
-            await entered.wait()
-            fake.connect()
-            await fake.requested(wire.InstanceRequest, 2)
             await wait_all_tasks_blocked()
+            waiting = entered.is_set()
+            fake.connect()
+            # The block that was entering when the session closed enters once the next one took its instance.
+            await entered.wait()
             replayed = server.holding("session-2")
             task_group.cancel_scope.cancel()
 
-    assert replayed == {_HELD: [("10.0.0.1", 1)]}
+    assert (waiting, replayed) == (False, {_HELD: [("10.0.0.1", 1)]})
 
 
 async def test_a_slow_registration_does_not_hold_up_another_service() -> None:
@@ -387,7 +388,7 @@ async def test_a_registration_that_the_server_applies_after_the_deregistration_i
     fake.answer(wire.InstanceRequest, instance)
 
     with anyio.fail_after(5):
-        async with _registrations(fake) as registrations:
+        async with _registrations(fake, timeout=0.05) as registrations:
             with pytest.raises(UnavailableError):
                 async with registrations.register(_KEY, (A,)):
                     raise AssertionError("entered")
@@ -440,17 +441,17 @@ async def test_a_block_that_leaves_behind_the_deregistration_of_a_new_session_ha
             task_group.start_soon(hold, registrations, B, leave_b)
             await fake.requested(wire.BatchInstanceRequest)
             await wait_all_tasks_blocked()
-            # The first block leaves and its update waits for the server, holding the lock of the service.
+            # The first block leaves and its update waits for the server.
             server.held = anyio.Event()
             leave_a.set()
             await fake.requested(wire.InstanceRequest, 2)
-            # The new session waits for the lock to replay the service, and the last block waits behind it.
+            # The new session replays the service, and the last block leaves while that request is on its way.
             fake.connect()
-            await wait_all_tasks_blocked()
+            await fake.requested(wire.InstanceRequest, 3)
             leave_b.set()
             await wait_all_tasks_blocked()
             server.held.set()
-            await fake.requested(wire.InstanceRequest, 3)
+            await fake.requested(wire.InstanceRequest, 4)
             await wait_all_tasks_blocked()
             after = server.holding("session-2")
 
@@ -460,5 +461,21 @@ async def test_a_block_that_leaves_behind_the_deregistration_of_a_new_session_ha
     ] == [
         ("session-1", "registerInstance"),
         ("session-1", "registerInstance"),
+        ("session-2", "registerInstance"),
         ("session-2", "deregisterInstance"),
     ]
+
+
+async def test_a_block_that_came_and_went_without_a_session_leaves_nothing_to_deregister_on_the_next() -> None:
+    fake = FakeRpc()
+    FakeNamingServer(fake)
+
+    with anyio.fail_after(5):
+        async with _registrations(fake, timeout=0.01) as registrations:
+            with pytest.raises(UnavailableError, match=r"No server answered within 0\.01 s"):
+                async with registrations.register(_KEY, (A,)):
+                    raise AssertionError("entered")
+            fake.connect()
+            await wait_all_tasks_blocked()
+
+    assert fake.sent == []

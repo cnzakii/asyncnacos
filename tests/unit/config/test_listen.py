@@ -1,3 +1,4 @@
+import logging
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 
@@ -111,10 +112,13 @@ async def test_the_listen_sends_the_md5_held_and_a_refresh_saves_the_snapshot() 
             server.contents[("d", "g")] = "b"
             watches.changed(_KEY)
             await anext(values)
-            await fake.requested(ConfigBatchListenRequest)
+            await wait_all_tasks_blocked()
 
-    listen = next(item.message for item in fake.sent if isinstance(item.message, ConfigBatchListenRequest))
-    assert listen.config_listen_contexts == [ConfigListenContext(group="g", md5=md5("a"), data_id="d", tenant="ns")]
+    # A key is listened to with the md5 of the content read last: after its first read, when the push has it
+    # compared, and after the read of the change.
+    assert [request.config_listen_contexts for request in fake.sent_of(ConfigBatchListenRequest)[:3]] == [
+        [ConfigListenContext(group="g", md5=md5(content), data_id="d", tenant="ns")] for content in "aab"
+    ]
     assert (
         storage.snapshots[local_key("ns", _KEY)]
         == b'{"data_id":"d","group":"g","content":"b","md5":"'
@@ -157,6 +161,50 @@ async def test_a_configuration_the_server_refuses_to_read_keeps_no_other_change_
             changed = [await anext(each) for index, each in enumerate(values) if index != 2]
 
     assert changed == [_item("b", data_id=key.data_id) for key in keys if key.data_id != "d2"]
+
+
+async def test_a_configuration_the_server_refuses_to_listen_to_keeps_no_other_watch_from_its_changes_on_any_session(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fake = FakeRpc()
+    server = FakeConfigServer(fake)
+    keys = [ConfigKey(data_id=f"d{index}", group="g") for index in range(5)]
+    server.contents.update({(key.data_id, "g"): "a" for key in keys})
+    refusing = False
+
+    async def listen(request: ConfigBatchListenRequest) -> Response | ServerError:
+        # The server refuses a whole batch for one key of it, as for a data id that it does not accept.
+        if refusing and any(context.data_id == "d2" for context in request.config_listen_contexts):
+            return ServerError("the data id is invalid", code=400)
+        return await server._listen(request)
+
+    fake.answer(ConfigBatchListenRequest, listen)
+    fake.connect()
+    changed: list[list[ConfigItem | None]] = []
+
+    with anyio.fail_after(5), caplog.at_level(logging.WARNING, logger="asyncnacos"):
+        async with _watching(fake) as watches, AsyncExitStack() as stack:
+            values = [await stack.enter_async_context(watches.watch(key)) for key in keys]
+            [await anext(each) for each in values]
+            refusing = True
+            # On the session that listened to all of them, then on the next one, which listens to none yet.
+            server.contents.update({(key.data_id, "g"): "b" for key in keys})
+            for key in keys:
+                watches.changed(key)
+            changed.append([await anext(each) for index, each in enumerate(values) if index != 2])
+            fake.drop()
+            server.contents.update({(key.data_id, "g"): "c" for key in keys})
+            fake.connect()
+            changed.append([await anext(each) for index, each in enumerate(values) if index != 2])
+            await wait_all_tasks_blocked()
+            # The requests that the first session took with it are reported too, without a key.
+            reported = {record.getMessage().split(";")[0] for record in caplog.records if "for " in record.getMessage()}
+
+    assert changed == [[_item(content, data_id=key.data_id) for key in keys if key.data_id != "d2"] for content in "bc"]
+    # The batch is split down to the key that the server refuses, which alone is reported and retried.
+    assert (True, ["d0", "d1"]) in _listens(fake, "session-2")
+    assert (True, ["d3", "d4"]) in _listens(fake, "session-2")
+    assert reported == {"Could not listen to the watched configurations for ConfigKey(data_id='d2', group='g')"}
 
 
 class _BusyOnce:
@@ -225,13 +273,20 @@ async def test_a_watch_whose_first_session_closed_at_once_is_listened_to_on_the_
     server.listening = anyio.Event()
     fake.connect()
 
+    async def watch(watches: Watches) -> None:
+        async with watches.watch(_KEY):
+            entered.set()
+
+    entered = anyio.Event()
     with anyio.fail_after(5):
-        async with _watching(fake) as watches, watches.watch(_KEY):
+        async with _watching(fake) as watches, anyio.create_task_group() as task_group:
+            task_group.start_soon(watch, watches)
             await fake.requested(ConfigBatchListenRequest)
             fake.drop()
             server.listening.set()
             fake.connect()
-            await fake.requested(ConfigBatchListenRequest, 2)
+            # The watch that was entering when the session closed enters on the next one.
+            await entered.wait()
 
     assert _listens(fake, "session-2")[0] == (True, ["d"])
 
@@ -293,20 +348,20 @@ async def test_every_watched_key_is_listened_to_again_after_the_resync_interval(
 async def test_3001_watched_keys_are_listened_to_in_batches_of_3000() -> None:
     fake = FakeRpc()
     FakeConfigServer(fake)
-    storage = MemoryStorage()
     keys = [ConfigKey(data_id=f"d{index}", group="g") for index in range(3001)]
-    storage.failover.update({local_key("ns", key): b"local" for key in keys})
+    fake.connect()
 
     with anyio.fail_after(20):
-        async with _watching(fake, storage) as watches, AsyncExitStack() as stack:
+        async with _watching(fake) as watches, AsyncExitStack() as stack:
             for key in keys:
                 await stack.enter_async_context(watches.watch(key))
+            # Each was read and listened to on its own; the next session is sent all of them together.
             fake.connect()
-            await fake.requested(ConfigBatchListenRequest, 2)
-            sizes = [len(contexts) for _, contexts in _listens(fake, "session-1")]
+            await fake.requested(ConfigBatchListenRequest, 3001 + 2)
+            sizes = [len(contexts) for _, contexts in _listens(fake, "session-2")]
             stack.pop_all()
 
-    assert sorted(sizes) == [1, 3000]
+    assert (len(_listens(fake, "session-1")), sorted(sizes)) == (3001, [1, 3000])
 
 
 async def test_a_failover_edit_reaches_the_watches_in_the_next_round() -> None:

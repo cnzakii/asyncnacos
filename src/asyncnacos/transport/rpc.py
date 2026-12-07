@@ -75,6 +75,10 @@ class Rpc(Protocol):
         request goes on that session alone and is never sent again, so that a successful answer certainly came on
         it.
 
+        The exception tells what became of the request, and every caller decides by it alone: an answer is
+        returned; AuthError, ServerError and ProtocolError say that the server answered and refused; UnavailableError
+        raised as itself says that the server did nothing; UnansweredError says that the outcome is unknown.
+
         Args:
             message: The request.
             resource: What the request acts on, for the signer.
@@ -92,10 +96,12 @@ class Rpc(Protocol):
         Raises:
             AuthError: The server refused the permission (error code 403).
             ServerError: The server answered with another failure; `code` holds its error code.
-            UnavailableError: No session answered within the timeout, or the transport is closed. With `session`, also
-                at once when that session closed before the answer or failed in transport, or the server no
-                longer knows it, which closes it. Without `idempotent`, also at once when the transport failed
-                after the request was sent: a server may have handled it, so its outcome is unknown.
+            UnavailableError: The server did nothing: no session was ready within the timeout, or the transport is
+                closed. With `session`, at once when that session had closed or its server no longer knows it,
+                which closes it: such a session is over.
+            UnansweredError: The request was sent and its outcome is unknown: no answer came within the timeout,
+                or the session closed before the answer. Without `idempotent`, at once when the transport failed
+                after the request was sent.
             ProtocolError: The server answered with a message of another type.
         """
         ...

@@ -14,9 +14,10 @@ import msgspec
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
 from asyncnacos.core.args import ConnectionArgs, Settings, Unpack
+from asyncnacos.core.reconcile import Reconciler
 from asyncnacos.core.remote import is_healthy, open_remote
 from asyncnacos.core.sessions import each_session
-from asyncnacos.exceptions import AuthError, UnavailableError, UnsupportedError
+from asyncnacos.exceptions import AuthError, UnansweredError, UnavailableError, UnsupportedError
 from asyncnacos.protocol import Request, Response
 from asyncnacos.protocol.abilities import LOCK
 from asyncnacos.protocol.messages.lock import (
@@ -32,7 +33,7 @@ from asyncnacos.utils.failure import report_failure, report_recovery
 from asyncnacos.utils.latest import Latest
 from asyncnacos.utils.single import SingleEntry
 
-from .lease import UNSUPPORTED, Holdings, Lease, hold, operate, outcome
+from .lease import UNSUPPORTED, Holdings, Lease, Undo, hold, operate, outcome
 
 __all__ = ["Acquisition", "LockClient", "Locks"]
 
@@ -43,6 +44,7 @@ _LOCK_TYPE = "NACOS_LOCK"
 _QUEUED_POLLS = 3
 # The longest TTL that a server keeps a lock for, in seconds, unless its nacos.lock.max_expire_time says otherwise.
 _MAX_TTL = 1800
+_UNDO = "take back what the server may hold"
 
 
 class _Wanted(msgspec.Struct, frozen=True, kw_only=True):
@@ -81,11 +83,14 @@ class Acquisition:
       queue, it is JOINING again.
     - WAITING waits for a notification of the server, which makes it HEAD, or for the poll, after which it sends a
       plain acquisition as JOINING does, which keeps its place and its wait time.
-    - Every request makes it ASKED until the answer. Without an answer within the timeout, or when the session
-      ended, what the server did is unknown: the owner is given up, and the acquisition goes on as JOINING with a
-      new owner, since the server would queue an owner that already holds the lock behind itself. A refused
-      permission and a server without the locks of Nacos 3.3 changed nothing: the state is the one before, and the
-      error reaches the caller. Any other error leaves it ASKED and reaches the caller.
+    - Every request makes it ASKED until its outcome, which is that of `Rpc.request`. An answer moves it as above.
+      UnansweredError leaves it ASKED: what the server did is unknown, so the owner is given up, and the
+      acquisition goes on as JOINING with a new owner, since the server would queue an owner that already holds
+      the lock behind itself. The new owner asks only once the server did what undoes the old one, or keeps
+      nothing of it anyway, so an acquisition never has more on its way than its request, or the two that undo
+      one owner. UnavailableError raised as itself, a refused permission and a server without the locks of Nacos
+      3.3 changed nothing: the state is the one before; the first waits for the next session, the others reach
+      the caller. Any other error leaves it ASKED and reaches the caller.
     - A session other than the one that the owner asked on makes it JOINING: the server dropped the queue of a
       session that ended.
 
@@ -96,7 +101,7 @@ class Acquisition:
     to nobody until its TTL runs out, or the place stays taken until its wait time does.
     """
 
-    def __init__(self, locks: "Locks", key: str, ttl: float, *, wait: bool) -> None:
+    def __init__(self, locks: "Locks", key: str, ttl: float, *, wait: bool, until: float = math.inf) -> None:
         """Prepare to acquire; nothing is sent until `run`.
 
         Args:
@@ -104,13 +109,15 @@ class Acquisition:
             key: The name of the lock.
             ttl: Seconds that the server keeps the lock after the acquisition and after each renewal.
             wait: Whether to wait in the queue of the server while the lock is not free. Without it, the whole
-                acquisition takes the timeout of the client at most.
+                acquisition takes the timeout of the client at most, counted from here.
+            until: When the caller stops waiting, on the clock of AnyIO, which cuts a request still on its way.
         """
         self._locks = locks
         self._key = key
         self._ttl = ttl
         self._wait_time = locks._poll * _QUEUED_POLLS if wait else None
         self._deadline = None if wait else anyio.current_time() + locks._timeout
+        self._until = min(until, self._deadline or math.inf)
         self._owner = uuid.uuid4().hex
         self._state = _State.JOINING
         # The session that the owner last asked on, when on the clock of AnyIO, and what wakes its wait.
@@ -123,35 +130,39 @@ class Acquisition:
 
         Raises:
             UnavailableError: No session was ready within the timeout of the client, or, without a wait, the
-                acquisition did not end within it.
+                acquisition did not end within it: then UnansweredError if a request got no answer.
             AuthError: The server refused the permission.
             UnsupportedError: The server has not the locks of Nacos 3.3.
             ServerError: The server answered with another failure, after which the session undoes what the server
                 may have done before.
         """
         locks = self._locks
-        delays = locks._backoff.delays()
+        failure: UnavailableError | None = None
         try:
             while True:
-                holdings = await locks._session(self._deadline)
+                holdings = await locks._session(self._deadline, failure)
                 if holdings is not self._holdings:
                     self._state = _State.JOINING
                 try:
                     await self._ask(holdings)
                 except UnavailableError as exc:
-                    self._leave()
+                    failure = exc
+                    undos = self._leave()
                     self._owner = uuid.uuid4().hex
                     self._state = _State.JOINING
                     # A caller cancelled meanwhile, as by its timeout or the end of the client, asks no more.
                     await anyio.lowlevel.checkpoint_if_cancelled()
-                    # The delay also paces the requests while a session that failed is not yet known to have ended.
-                    delay = next(delays)
-                    report_failure(exc, f"acquire lock {self._key}", delay)
-                    # Without a wait, the deadline bounds the pause too; the next session lookup then raises.
-                    await anyio.sleep_until(min(anyio.current_time() + delay, self._deadline or math.inf))
+                    report_failure(exc, f"acquire lock {self._key}, which a new owner asks for")
+                    # Without a wait, the deadline bounds this wait too; the next session lookup then raises.
+                    with anyio.move_on_at(self._deadline or math.inf):
+                        if isinstance(exc, UnansweredError):
+                            await holdings.undone(*undos)
+                        else:
+                            # The server did nothing because the session is over, which its holdings learn next.
+                            await holdings.ended.wait()
                     continue
+                failure = None
                 report_recovery()
-                delays = locks._backoff.delays()
                 if self._state is _State.GRANTED:
                     return Lease(locks._rpc, self._instance, sent=self._sent, holdings=holdings)
                 if self._state is _State.REFUSED:
@@ -175,7 +186,8 @@ class Acquisition:
         """Send one acquisition on the session of `holdings`, and move to the state that its answer gives.
 
         Raises:
-            UnavailableError: No answer came within the timeout, or the session ended; the state stays ASKED.
+            UnansweredError: No answer came in time, or the session ended meanwhile; the state stays ASKED.
+            UnavailableError: The session had ended; the state is the one before.
         """
         before = self._state
         instance = msgspec.structs.replace(
@@ -190,16 +202,19 @@ class Acquisition:
         self._state = _State.ASKED
         try:
             # An answer may grant the lock to a caller cancelled meanwhile, which must then release it; only the
-            # deadline of an acquisition without a wait cuts the request short, leaving its outcome unknown.
-            with anyio.CancelScope(shield=True, deadline=self._deadline or math.inf) as request:
+            # time that the caller gave the acquisition cuts the request short, leaving its outcome unknown.
+            with anyio.CancelScope(shield=True, deadline=self._until) as request:
                 result = outcome(await operate(self._locks._rpc, holdings.session, instance, LockOperation.ACQUIRE))
-        except (AuthError, UnsupportedError):
+        except UnansweredError:
+            raise
+        except (AuthError, UnsupportedError, UnavailableError):
             self._state = before
             raise
         if request.cancelled_caught:
-            raise UnavailableError(f"Lock {self._key} got no answer within {self._locks._timeout} s")
-        if holdings.ended:
+            raise UnansweredError(f"Lock {self._key} got no answer before its acquisition ran out of time")
+        if holdings.ended.is_set():
             # The server undid, with the session, whatever it answered; a client that closed takes no lease either.
+            self._state = before
             raise UnavailableError(f"The session that asked for lock {self._key} ended")
         if result.success:
             self._state = _State.GRANTED
@@ -212,17 +227,19 @@ class Acquisition:
         else:
             self._state = _State.WAITING
 
-    def _leave(self) -> None:
-        """Leave the owner: have its session undo what the state says the server may hold for it."""
+    def _leave(self) -> list[Undo]:
+        """Leave the owner: have its session undo what the state says the server may hold for it, and return that."""
         holdings = self._holdings
         if holdings is None:
-            return
+            return []
 
         holdings.waiters.pop(self._owner, None)
+        undos: list[Undo] = []
         if self._state is _State.ASKED:
-            holdings.undo(self._instance, LockOperation.RELEASE, self._sent + self._ttl)
+            undos.append(holdings.undo(self._instance, LockOperation.RELEASE, self._sent + self._ttl))
         if self._state in (_State.ASKED, _State.WAITING, _State.HEAD) and self._wait_time is not None:
-            holdings.undo(self._instance, LockOperation.CANCEL_WAIT, self._sent + self._wait_time)
+            undos.append(holdings.undo(self._instance, LockOperation.CANCEL_WAIT, self._sent + self._wait_time))
+        return undos
 
 
 class Locks:
@@ -234,7 +251,8 @@ class Locks:
     undoes when it ends without the lock. Every lease, of a block or not, is renewed by a task of `Locks` until
     it is released or lost, so the cancellation of a caller stops no renewal while its block still runs. Leaving
     `Locks` ends every lease and makes every acquisition still running raise UnavailableError at once; the server
-    frees the rest when the connection closes.
+    frees the rest when the connection closes. What an acquisition or a lease may have left on the server, a
+    Reconciler takes back, served on each session; see `Holdings.undo`.
     """
 
     # The leases, each with whether to renew it, on their way to the task that keeps them.
@@ -248,8 +266,7 @@ class Locks:
         Args:
             rpc: The transport.
             timeout: Seconds that an acquisition waits for a session, and that one without a wait takes at most.
-            backoff: The delays between failed renewals, between the attempts to undo in the background, and
-                before an acquisition that got no answer asks again.
+            backoff: The delays between failed renewals, and between the attempts to undo in the background.
             renew_every: The longest time between two renewals of a held lock, in seconds.
             poll: Seconds that a waiter waits for a notification before it asks again.
         """
@@ -259,6 +276,15 @@ class Locks:
         self._renew_every = renew_every
         self._poll = poll
         self._holdings: Latest[Holdings | None] = Latest(None)
+        # Nothing is ever wanted of an owner that gave up: its keys are only released.
+        self._undoing: Reconciler[Undo, None] = Reconciler(
+            self._undo,
+            {},
+            action=_UNDO,
+            release=_UNDO,
+            backoff=backoff,
+            refresh=False,
+        )
         self._acquiring: set[anyio.CancelScope] = set()
         self._stack = AsyncExitStack()
 
@@ -319,14 +345,16 @@ class Locks:
             woken.set()
 
     async def _follow(self, session: Session) -> None:
-        async with anyio.create_task_group() as tasks:
-            holdings = Holdings(self._rpc, session, tasks, backoff=self._backoff)
-            self._holdings.publish(holdings)
-            try:
-                await anyio.sleep_forever()
-            finally:
-                self._holdings.publish(None)
-                holdings.end("the connection that held it closed")
+        holdings = Holdings(session, self._undoing)
+        self._holdings.publish(holdings)
+        try:
+            await self._undoing.serve(session)
+        finally:
+            self._holdings.publish(None)
+            holdings.end("the connection that held it closed")
+
+    async def _undo(self, session: Session, undo: Undo, wanted: None) -> None:
+        await operate(self._rpc, session, undo.instance, undo.operation)
 
     async def _check(self) -> None:
         if not (await self._rpc.abilities()).get(LOCK, False):
@@ -350,8 +378,13 @@ class Locks:
                 async for lease, renew in leases:
                     task_group.start_soon(lease._keep, self._renew_every, self._backoff, renew)
 
-    async def _session(self, deadline: float | None) -> Holdings:
-        """Return the holdings of the current session, waiting for one until `deadline`, else for the timeout."""
+    async def _session(self, deadline: float | None, failure: UnavailableError | None = None) -> Holdings:
+        """Return the holdings of the current session, waiting for one until `deadline`, else for the timeout.
+
+        Raises:
+            UnavailableError: No session came in time: `failure`, what the last request of the caller failed
+                with, if it is given.
+        """
         with anyio.move_on_at(anyio.current_time() + self._timeout if deadline is None else deadline):
             # A session that is there is found without a checkpoint, which alone notices a deadline that passed.
             await anyio.lowlevel.checkpoint_if_cancelled()
@@ -359,18 +392,20 @@ class Locks:
                 async for holdings in values:
                     if holdings is not None:
                         return holdings
-        raise UnavailableError(f"No server was ready within {self._timeout} s")
+            raise UnavailableError("The client closed")
+        raise failure or UnavailableError(f"No server was connected within {self._timeout} s")
 
     async def _acquire(self, key: str, ttl: float, *, wait: bool, timeout: float | None = None) -> Lease | None:
         """Run one acquisition, for `timeout` at most, until it ends or the client closes."""
         acquiring = anyio.CancelScope()
         self._acquiring.add(acquiring)
         try:
-            # The limit covers the acquisition, a wait for a session included, never what follows it. Reaching it
-            # undoes the acquisition in the background, as any cancellation does.
-            with acquiring, anyio.fail_after(timeout):
+            # The limit covers the acquisition, the check of the server and a wait for a session included, never
+            # what follows it. Reaching it undoes the acquisition in the background, as any cancellation does.
+            with acquiring, anyio.fail_after(timeout) as limit:
+                acquisition = Acquisition(self, key, ttl, wait=wait, until=limit.deadline)
                 await self._check()
-                return await Acquisition(self, key, ttl, wait=wait).run()
+                return await acquisition.run()
         finally:
             self._acquiring.discard(acquiring)
         raise UnavailableError(f"The client closed while waiting for lock {key}")
@@ -450,9 +485,10 @@ class LockClient:
 
         A request for the lock that gets no answer within the timeout of the client, or whose connection closes,
         may have been granted all the same. The client then has the server release that lock and that place in
-        the queue, in the background, and asks again as a new owner, at the end of the queue; so does it when the
-        wait ends by `timeout`, a cancellation or an error. A request that reaches the server only after that
-        release keeps the lock from every owner until `ttl` runs out.
+        the queue, in the background, and asks again as a new owner, at the end of the queue, once the server
+        did both or keeps neither anyway, as when `ttl` has passed since the request. It has them released
+        likewise when the wait ends by `timeout`, a cancellation or an error. A request that reaches the server
+        only after that release keeps the lock from every owner until `ttl` runs out.
 
         A lock is not reentrant: a second `lock` of a key that the client holds waits for the first to end.
         While the block runs, the client renews the lease unless `renew` is false, and losing it, as when the
@@ -481,8 +517,8 @@ class LockClient:
 
         Raises:
             ValueError: `key`, `ttl`, `renew` or `timeout` is invalid, on calling.
-            TimeoutError: On entering, the lock was not acquired within `timeout`; the client leaves the queue of
-                the server in the background.
+            TimeoutError: On entering, the lock was not acquired within `timeout`, which also ends a request
+                still without an answer; the client leaves the queue of the server in the background.
             UnsupportedError: On entering, the server has no locks, or not those of Nacos 3.3.
             UnavailableError: On entering, no server was connected for the timeout of the client, or the client
                 closed while the acquisition waited.
@@ -512,8 +548,8 @@ class LockClient:
         Raises:
             ValueError: `key`, `ttl` or `renew` is invalid, on calling.
             UnsupportedError: On entering, the server has no locks, or not those of Nacos 3.3.
-            UnavailableError: On entering, no server answered within the timeout of the client, or the client
-                closed meanwhile.
+            UnavailableError: On entering, no server answered within the timeout of the client, counted from the
+                call, or the client closed meanwhile; UnansweredError when a server was asked and did not answer.
             AuthError: On entering, the server refused the permission.
             ServerError: On entering, the server answered with another failure; see `lock`.
             LockLostError: On leaving, the lease was lost while the block ran; see `lock`.

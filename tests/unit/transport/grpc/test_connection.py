@@ -12,7 +12,7 @@ from support.helpers import unanswered
 from support.tasks import library_tasks
 
 from asyncnacos import __version__
-from asyncnacos.exceptions import NacosError, ProtocolError, UnavailableError
+from asyncnacos.exceptions import NacosError, ProtocolError, UnansweredError, UnavailableError
 from asyncnacos.protocol import Request, Response, encode
 from asyncnacos.protocol.messages.config import ConfigChangeNotifyRequest, ConfigChangeNotifyResponse
 from asyncnacos.protocol.messages.connection import (
@@ -157,7 +157,7 @@ async def test_a_call_cut_by_the_closing_channel_raises_unavailable(nacos: FakeN
             await received.wait()
 
     assert [(type(failure), failure.message) for failure in failures] == [
-        (UnavailableError, f"HealthCheckRequest to {nacos.address} failed: the connection closed")
+        (UnansweredError, f"HealthCheckRequest to {nacos.address} failed: the connection closed")
     ]
 
 

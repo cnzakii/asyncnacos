@@ -1,7 +1,7 @@
 """Followed, a key that a client follows on the server and in its failover data, and follow_failover."""
 
-from collections.abc import Callable, Hashable, Iterable, Mapping
-from typing import Generic, NoReturn, TypeVar
+from collections.abc import Awaitable, Callable, Hashable, Iterable, Mapping
+from typing import Generic, NoReturn, TypeVar, cast
 
 import anyio
 
@@ -11,7 +11,7 @@ from asyncnacos.utils.latest import Latest
 
 from .local import LocalData
 
-__all__ = ["Followed", "close_all", "follow_failover"]
+__all__ = ["Followed", "close_all", "follow_failover", "server_value"]
 
 K = TypeVar("K", bound=Hashable)
 V = TypeVar("V")
@@ -94,6 +94,16 @@ class Followed(Generic[V]):
         if self._server:
             return self._server
         return () if self.stand_in is None else (self.stand_in,)
+
+
+async def server_value(followed: Followed[V], settled: Callable[[], Awaitable[None]]) -> V:
+    """Return the value that the server sent of a followed key once `settled` returns, which a sync then took.
+
+    Raises:
+        Exception: Whatever `settled` raised; see `EntryLifecycle.open`.
+    """
+    await settled()
+    return cast(V, followed.server)
 
 
 async def follow_failover(

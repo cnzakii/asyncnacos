@@ -15,7 +15,7 @@ import grpc
 import msgspec
 
 from asyncnacos import __version__
-from asyncnacos.exceptions import ProtocolError, UnavailableError
+from asyncnacos.exceptions import ProtocolError, UnansweredError, UnavailableError
 from asyncnacos.protocol import Message, Request, Response, decode, encode
 from asyncnacos.protocol.abilities import CLIENT_ABILITIES
 from asyncnacos.protocol.messages.connection import (
@@ -114,7 +114,8 @@ class Connection:
             The response, whatever its result code or type.
 
         Raises:
-            UnavailableError: The call failed, timed out or was cut by the closing channel.
+            UnansweredError: The call failed, timed out or was cut by the closing channel; the server may have
+                handled the request.
             ProtocolError: The server answered with something other than a response.
         """
         response = await _call(self._unary, self.address, message, headers, timeout, self._client_ip)
@@ -324,13 +325,13 @@ async def _call(
     try:
         data = await _grpc(method(encode(message, headers, client_ip), timeout=timeout))
     except grpc.aio.AioRpcError as exc:
-        raise UnavailableError(f"{type(message).__name__} to {address} failed: {exc.code().name}") from exc
+        raise UnansweredError(f"{type(message).__name__} to {address} failed: {exc.code().name}") from exc
     except asyncio.CancelledError:
         # grpc.aio also cancels the calls of a channel that closes; only a cancellation that this task received
         # during the call propagates. One it received before still counts while its shielded cleanup sends this.
         if task is not None and task.cancelling() > cancellations:
             raise
-        raise UnavailableError(f"{type(message).__name__} to {address} failed: the connection closed") from None
+        raise UnansweredError(f"{type(message).__name__} to {address} failed: the connection closed") from None
     response, _ = decode(data)
     if not isinstance(response, Response):
         raise ProtocolError(f"{address} answered {type(message).__name__} with a {type(response).__name__}")

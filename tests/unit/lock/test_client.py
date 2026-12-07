@@ -9,11 +9,12 @@ from support.fake_nacos import PORT_OFFSET, FakeNacos
 from support.fake_rpc import FakeRpc, Sent
 from support.tasks import library_tasks, wait_all_tasks_blocked
 
-from asyncnacos.exceptions import LockLostError, ServerError, UnavailableError, UnsupportedError
+from asyncnacos.exceptions import LockLostError, ServerError, UnansweredError, UnavailableError, UnsupportedError
 from asyncnacos.lock import Lease, LockClient
 from asyncnacos.lock.client import Locks
 from asyncnacos.protocol import Request, Resource, Response
 from asyncnacos.protocol.messages.config import ConfigChangeNotifyRequest
+from asyncnacos.protocol.messages.connection import ErrorResponse
 from asyncnacos.protocol.messages.lock import (
     LockInstance,
     LockNotificationRequest,
@@ -186,7 +187,7 @@ async def test_a_waiter_whose_session_ends_raises_unavailable_when_no_session_fo
     with anyio.fail_after(5):
         async with open_locks(fake) as locks, anyio.create_task_group() as task_group:
             task_group.start_soon(_after_requests, fake, 2, server.close_connection)
-            with pytest.raises(UnavailableError, match=r"No server was ready within 1\.0 s"):
+            with pytest.raises(UnavailableError, match=r"No server was connected within 1\.0 s"):
                 await _wait_unless_unavailable(locks, unless=False)
 
     assert (server.operations, server.strays) == ([_ACQUIRE, _ACQUIRE], [])
@@ -271,7 +272,7 @@ async def test_an_acquisition_after_locks_closed_raises_unavailable_without_send
         async with fake.open(_unanswered) as rpc:
             async with Locks(rpc, timeout=1.0, backoff=_FAST) as locks:
                 pass
-            with pytest.raises(UnavailableError, match=r"No server was ready within 1\.0 s"):
+            with pytest.raises(UnavailableError, match=r"^The client closed$"):
                 await _acquire(locks, entry)
 
     assert fake.sent == []
@@ -337,6 +338,88 @@ async def test_a_wait_past_the_timeout_raises_timeout_error_and_leaves_the_queue
         {"k": "other"},
         {"k": []},
     )
+
+
+async def test_an_acquisition_on_a_session_that_never_answers_keeps_a_bounded_number_of_requests_on_their_way() -> None:
+    """Each owner is undone before the next one asks, so the requests on their way never add up."""
+    fake = FakeRpc(timeout=0.05)
+    fake.connect(abilities=ABILITIES)
+    flying: set[int] = set()
+    most = 0
+
+    async def never_answer(request: LockOperationRequest) -> Response:
+        nonlocal most
+        flying.add(id(request))
+        most = max(most, len(flying))
+        try:
+            await anyio.sleep_forever()
+        finally:
+            flying.discard(id(request))
+        raise AssertionError("unreachable")
+
+    fake.answer(LockOperationRequest, never_answer)
+
+    with anyio.fail_after(5):
+        # Both what undoes an owner and its place in the queue last three tenths of a second.
+        async with open_locks(fake, poll=0.1) as locks:
+            with anyio.move_on_after(1.0):
+                await locks.acquire("k", ttl=0.3)
+            await wait_all_tasks_blocked()
+
+    acquisitions = _operations(fake).count(_ACQUIRE)
+    # The request of an owner, or the two that undo it: its release and its leaving of the queue.
+    assert most == 2
+    # A new owner asks only once the server keeps nothing of the last, a few times in a second.
+    assert 2 <= acquisitions <= 4
+    assert len(set(_owners(fake))) == acquisitions
+
+
+async def test_an_acquire_whose_request_gets_no_answer_ends_at_its_timeout_and_is_undone() -> None:
+    fake = FakeRpc(timeout=10.0)
+    server = FakeLockServer(fake)
+    server.acquiring = anyio.Event()
+    fake.connect(abilities=ABILITIES)
+
+    with anyio.fail_after(5):
+        async with open_locks(fake) as locks:
+            started = anyio.current_time()
+            with pytest.raises(TimeoutError):
+                await locks.acquire("k", ttl=30.0, timeout=0.1)
+            waited = anyio.current_time() - started
+            # The request that the timeout cut may still be granted, so its owner is undone.
+            server.acquiring.set()
+            await fake.requested(LockOperationRequest, 3)
+            await wait_all_tasks_blocked()
+
+    assert waited < 1.0
+    assert (set(_operations(fake)), len(fake.sent), server.holders, len(set(_owners(fake)))) == (
+        {_ACQUIRE, _RELEASE, _CANCEL_WAIT},
+        3,
+        {},
+        1,
+    )
+
+
+async def test_the_time_of_an_acquisition_without_a_wait_starts_before_it_looks_for_the_server() -> None:
+    fake = FakeRpc(timeout=10.0)
+    server = FakeLockServer(fake)
+    server.acquiring = anyio.Event()
+
+    with anyio.fail_after(5):
+        async with (
+            fake.open(_unanswered) as rpc,
+            Locks(rpc, timeout=0.4, backoff=_FAST) as locks,
+            anyio.create_task_group() as task_group,
+        ):
+            task_group.start_soon(_after_delay, 0.3, lambda: fake.connect(abilities=ABILITIES))
+            started = anyio.current_time()
+            # The server was there and did not answer, which the error says.
+            with pytest.raises(UnansweredError, match="Lock k got no answer before its acquisition ran out of time"):
+                await locks.try_acquire("k", ttl=30.0)
+            waited = anyio.current_time() - started
+
+    # The timeout of the client in all, not once for a server and once more for its answer.
+    assert 0.35 < waited < 0.6
 
 
 async def test_the_timeout_covers_a_wait_for_a_session() -> None:
@@ -497,7 +580,8 @@ async def test_an_acquisition_without_a_wait_raises_unavailable_once_the_timeout
             fake.open(_unanswered) as rpc,
             Locks(rpc, timeout=0.05, backoff=_FAST) as locks,
         ):
-            with pytest.raises(UnavailableError, match=r"No server was ready within 0\.05 s"):
+            # The server was there, so the error is that of the last request, which lost its session.
+            with pytest.raises(UnansweredError, match=r"^LockOperationRequest lost its session session-\d+$"):
                 await _acquire(locks, entry)
 
     assert len(fake.sent) > 1
@@ -759,6 +843,27 @@ async def test_the_client_acquires_and_releases_leases_without_a_block(nacos: Fa
     )
 
 
+async def test_an_acquisition_that_the_server_did_not_take_asks_again_on_the_next_connection_and_undoes_nothing(
+    nacos: FakeNacos,
+) -> None:
+    operations: list[LockOperation | None] = []
+
+    def unregistered_once(request: LockOperationRequest, headers: object) -> Response:
+        operations.append(request.lock_operation_enum)
+        if len(operations) == 1:
+            # The server no longer knows the connection, so it did nothing, and the client replaces the connection.
+            return ErrorResponse(result_code=500, error_code=301, message="Connection is unregistered.")
+        return LockOperationResponse(result=True, lock_result=LockResult(success=True, reentrant_count=1))
+
+    nacos.handle(LockOperationRequest, unregistered_once)
+    with anyio.fail_after(5):
+        async with _client(nacos) as client:
+            lease = await client.acquire("k")
+            await lease.release()
+
+    assert (operations, len(nacos.connections)) == ([_ACQUIRE, _ACQUIRE, _RELEASE], 2)
+
+
 async def test_the_client_labels_its_connection_and_wakes_a_waiting_lock_on_a_notification(nacos: FakeNacos) -> None:
     acquisitions: list[LockInstance] = []
     queued, leave, acquired = anyio.Event(), anyio.Event(), anyio.Event()
@@ -895,6 +1000,11 @@ async def _wait_unless_unavailable(locks: Locks, *, unless: bool = True) -> None
     except UnavailableError:
         if not unless:
             raise
+
+
+async def _after_delay(seconds: float, action: Callable[[], object]) -> None:
+    await anyio.sleep(seconds)
+    action()
 
 
 async def _after_requests(fake: FakeRpc, count: int, action: Callable[[], object]) -> None:

@@ -168,9 +168,9 @@ class NamingClient:
         Blocks of one service may overlap: the server holds the union of the instances of the open blocks, and
         leaving a block removes only what no other open block registers. An instance is identified by its
         address, port and cluster; of two blocks that describe one instance, the one opened later wins. The
-        instances are registered again after each reconnection. Leaving the block normally waits up to the
-        timeout for the server to take the change, then leaves it to the background; an exception or a
-        cancellation leaves it to the background at once.
+        instances are registered again after each reconnection. Entering the block, and leaving it normally,
+        wait up to the timeout for the server to take the change, which leaving then leaves to the background;
+        an exception or a cancellation leaves it to the background at once.
 
         Args:
             service: The service name: not blank, without whitespace or `@@`.
@@ -179,7 +179,8 @@ class NamingClient:
 
         Raises:
             ValueError: `service`, `group` or an instance is invalid, or no instance is given, on calling.
-            UnavailableError: On entering, no server answered.
+            UnavailableError: On entering, no server answered within the timeout: as UnansweredError when the
+                registration was sent, which is taken back in the background if it reached the server.
             AuthError: On entering, the server refused the permission.
             ServerError: On entering, the server refused the registration, such as for a service of persistent
                 instances.

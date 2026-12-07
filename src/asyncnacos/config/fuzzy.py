@@ -58,13 +58,13 @@ class FuzzyWatches(fuzzy.FuzzyWatches[ConfigKey, ConfigKeyEvent]):
             rpc: The transport.
             namespace: The namespace of the client.
             backoff: The delays between failed watches.
-            timeout: Seconds that the end of the last watch of a pattern waits for the server to cancel it.
+            timeout: Seconds that the first watch of a pattern waits for the server, and the end of the last one.
         """
         super().__init__(
             rpc,
             _Dialect(),
             namespace=namespace,
-            action="watch the fuzzy patterns",
+            what="fuzzy patterns",
             backoff=backoff,
             timeout=timeout,
         )

@@ -6,12 +6,16 @@ from pathlib import Path
 import anyio
 import httpx
 import pytest
+from support.memory_storage import MemoryStorage
 from support.nacos_server import NacosServer
+from support.tcp_proxy import TcpProxy
 
 from asyncnacos.auth import PasswordAuth
 from asyncnacos.config import ConfigClient, ConfigItem, ConfigKey, ConfigKeyEvent
 from asyncnacos.exceptions import ConflictError, UnsupportedError
 from asyncnacos.storage import FileStorage, Storage
+from asyncnacos.storage.base import StorageKey
+from asyncnacos.utils.backoff import Backoff
 
 pytestmark = [pytest.mark.nacos, pytest.mark.anyio]
 
@@ -157,6 +161,48 @@ async def test_the_last_watch_leaving_normally_stops_the_listen_on_the_server(
 
     assert list(during.values()) == [_md5("a")]
     assert after == {}
+
+
+async def test_a_configuration_that_the_server_refuses_to_listen_to_keeps_no_other_watch_from_its_listen(
+    nacos_server: NacosServer, credentials: PasswordAuth | None, group: str
+) -> None:
+    """The server refuses a batch listen for one data id that it does not accept, here one of other letters."""
+    refused = "配置"
+    storage = MemoryStorage()
+
+    async def held() -> dict[str, str]:
+        return await _listeners(nacos_server, "d", group)
+
+    with anyio.fail_after(60):
+        async with (
+            TcpProxy(nacos_server.address.host, nacos_server.address.port + 1000) as proxy,
+            ConfigClient(
+                servers=[str(nacos_server.address)],
+                auth=credentials,
+                timeout=10,
+                storage=storage,
+                backoff=Backoff(initial=0.1, maximum=0.5),
+                grpc_port_offset=proxy.port - nacos_server.address.port,
+            ) as config,
+        ):
+            # Failover data lets the watch of the refused key start, so the client keeps wanting it listened to.
+            storage.failover[StorageKey(module="config", namespace="", group=group, name=refused)] = b"local"
+            await config.publish("d", "a", group=group)
+            await _until(config, "d", group, lambda item: item is not None)
+            async with config.watch(refused, group=group) as local, config.watch("d", group=group):
+                first = await anext(local)
+                while not await held():
+                    await anyio.sleep(0.1)
+                proxy.cut()
+                while await held():
+                    await anyio.sleep(0.1)
+                proxy.restore()
+                # The next connection is sent both keys together, and listens to the one that the server accepts.
+                while not (again := await held()):
+                    await anyio.sleep(0.1)
+            await config.remove("d", group=group)
+
+    assert (first is not None and first.content, list(again.values())) == ("local", [_md5("a")])
 
 
 async def test_a_cancelled_watch_is_unlistened_in_the_background(

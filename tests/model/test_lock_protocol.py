@@ -2,8 +2,9 @@
 
 The model is written from the code, not imported from it: `Rules` follows the lock module of Nacos 3.3.1, cited as
 `File.java:line` under alibaba/nacos@3.3.1:lock/src/main/java/com/alibaba/nacos/lock, and `Client` follows
-`Acquisition` and `Locks` of `src/asyncnacos/lock/client.py` and `Holdings` and `Lease` of `lease.py`, cited by the
-name of what it follows. A change of either side needs the same change here.
+`Acquisition` and `Locks` of `src/asyncnacos/lock/client.py`, `Holdings` and `Lease` of `lease.py`, and the policy
+of `Reconciler` in `src/asyncnacos/core/reconcile.py` for what a session undoes, cited by the name of what it
+follows. A change of either side needs the same change here.
 
 Scope: one key; one acquisition per client process (`LockClient.lock` or `try_lock`), with the owners it asks as,
 its lease, its renewals, its release and what its session undoes in the background; one connection per process at a
@@ -30,7 +31,7 @@ The exploration is a breadth-first search, so every trace is a shortest one; `py
 checked as "every acquisition ends in a fair continuation": from every state at the horizon, the network recovers
 (no more losses, errors or lost notifications, every request answered in time, every block ends) and every
 acquisition must end within a bounded number of steps. Set ASYNCNACOS_MODEL_EXHAUSTIVE=1 to also run the larger
-configurations, which take minutes and up to 4 million states each, several gigabytes of memory.
+configurations, the largest of which took 36 seconds, 1.6 million states and 1.2 GB when this was written.
 """
 
 import os
@@ -97,7 +98,7 @@ class Server(NamedTuple):
 class Acquisition(NamedTuple):
     """The task running `Acquisition.run` for `Locks.lock` or `Locks.try_lock`, then the lease and its block."""
 
-    pc: str  # session, ask, wait, held, releasing, done
+    pc: str  # session, ask, undo, wait, held, releasing, done
     # The owner it asks as, `Acquisition._owner`: the number of its process at first, plus the number of processes
     # for each new owner, so that an owner modulo the number of processes is its process.
     owner: int
@@ -117,7 +118,8 @@ class Process(NamedTuple):
 
     conn: int  # the session that `Locks._follow` serves, or NONE while reconnecting
     closed: bool
-    # The tasks of `Holdings._undo`, sorted: (operation, owner, deadline, when the request on its way times out).
+    # What `Holdings.undo` gave the Reconciler of `Locks` to take back, sorted: (operation, owner, deadline, when the
+    # request on its way times out).
     undoing: tuple[tuple[str, int, int, int], ...]
     acq: Acquisition
 
@@ -391,12 +393,21 @@ class Client:
         """`Acquisition._ask`: ASKED until the answer; another session than the owner asked on makes it JOINING
         first, and only HEAD sends the retry of the head of the queue. The ask is shielded."""
         a, conn = self.acq(s, p), s.procs[p].conn
+        if conn not in s.server.alive:
+            # UNREGISTERED: the server did nothing, `Rpc.request` raises UnavailableError as itself and
+            # `_GrpcRpc._known` abandons the connection, whose end the acquisition waits for, then for a session.
+            return self.disconnected(s, p)
         state = a.state if conn == a.holdings else "joining"
         kind = "try" if self.cfg.modes[p] == "try" else ("retry" if state == "head" else "plain")
-        s = self.set(
-            s, p, pc="ask", state=state, holdings=conn, woken=False, sent=s.now, t=s.now + self.cfg.request_timeout
-        )
+        s = self.set(s, p, pc="ask", state=state, holdings=conn, woken=False, sent=s.now, t=self.cut(s.now, p))
         return Network.request(s, conn, a.owner, "ask", "ACQUIRE", kind)
+
+    def cut(self, now: int, p: int) -> int:
+        """When an ACQUIRE sent now is cut: by the timeout of its request, or earlier by `Acquisition._until`, the
+        time that the caller gave the acquisition."""
+        limit = self.cfg.lock_timeout if self.cfg.modes[p] == "lock" else self.cfg.session_timeout
+        until = now + self.cfg.request_timeout
+        return until if limit is None else max(now, min(until, limit))
 
     def answered(self, s: State, p: int, result: str) -> State:
         """The state that the answer gives, the end of `Acquisition._ask`, then the rest of the loop of `run`."""
@@ -422,11 +433,20 @@ class Client:
         return self.set(s, p, pc="wait", t=s.now + self.cfg.poll)
 
     def gave_up(self, s: State, p: int) -> State:
-        """The `except UnavailableError` of `Acquisition.run`, for an ACQUIRE without an answer within the timeout or
-        on a session that ended: its outcome is unknown, so undo it, and go on as a new owner; the backoff is 0."""
+        """The `except UnavailableError` of `Acquisition.run` for UnansweredError, an ACQUIRE without an answer in
+        time or on a session that ended meanwhile: its outcome is unknown, so undo it, and go on as a new owner, which
+        asks only once the old one is undone."""
         s = self.leave(s, p, asked=True)
-        s = self.set(s, p, owner=self.acq(s, p).owner + self.n, state="joining")
-        return self.session(s, p)
+        s = self.set(s, p, pc="undo", owner=self.acq(s, p).owner + self.n, state="joining")
+        return self.proceed(s, p)
+
+    def proceed(self, s: State, p: int) -> State:
+        """`Holdings.undone`: the acquisition goes on once the server answered what undoes its last owner, or keeps
+        nothing of it anyway, as when the session ended."""
+        a = self.acq(s, p)
+        if a.pc == "undo" and not any(task[1] == a.owner - self.n for task in s.procs[p].undoing):
+            return self.session(s, p)
+        return s
 
     def leave(self, s: State, p: int, *, asked: bool) -> State:
         """`Acquisition._leave`: ASKED undoes the lock and the place in the queue, WAITING and HEAD the place."""
@@ -513,7 +533,10 @@ class Client:
         s = self.release_later(s, p)
         return self.end(s, p, "released in the background")
 
-    # What the session undoes, `Holdings`: each in a task of its own, sent again until its deadline.
+    # What the session undoes, `Holdings` and the Reconciler of `Locks`: each key with a request of its own, sent
+    # again when it gets no answer, until an answer or until the server keeps nothing of the owner anyway. The model
+    # has no error answer to them, which the Reconciler retries likewise, and no backoff, whose delays are far below
+    # a tick.
 
     def undo(self, s: State, p: int, conn: int, operation: str, owner: int, deadline: int) -> State:
         """`Holdings.undo`: nothing once the session ended, or once the server keeps nothing of the owner anyway."""
@@ -525,13 +548,17 @@ class Client:
         return Network.request(s, conn, owner, f"undo {operation}", operation)
 
     def undone(self, s: State, p: int, operation: str, owner: int) -> State:
-        """Any answer ends the task of `Holdings._undo`, and so does its deadline."""
+        """An answer settles the key, which the Reconciler forgets, and so does its deadline: `Reconciler._done` and
+        `_due`. The acquisition that awaited it may go on."""
+        return self.proceed(self.forget(s, p, operation, owner), p)
+
+    def forget(self, s: State, p: int, operation: str, owner: int) -> State:
         s = Network.abandon(s, owner, f"undo {operation}")
         return self.set_proc(s, p, undoing=tuple(t for t in s.procs[p].undoing if t[:2] != (operation, owner)))
 
     def undo_again(self, s: State, p: int, operation: str, owner: int, deadline: int) -> State:
-        """A request of `Holdings._undo` timed out and is sent again at once, the backoff being 0."""
-        return self.undo(self.undone(s, p, operation, owner), p, s.procs[p].conn, operation, owner, deadline)
+        """A request of the Reconciler got no answer and is sent again, `Reconciler._unanswered`."""
+        return self.undo(self.forget(s, p, operation, owner), p, s.procs[p].conn, operation, owner, deadline)
 
     # Answers and pushes.
 
@@ -563,6 +590,8 @@ class Client:
         a = self.acq(s, p)
         if a.pc == "ask":
             return self.gave_up(s, p)
+        if a.pc == "undo":
+            return self.proceed(s, p)
         if a.pc == "wait":
             return self.session(self.set(s, p, state="head"), p)
         if a.pc == "held":
@@ -585,7 +614,7 @@ class Client:
         a = self.acq(s, p)
         if a.pc == "held":
             s = self.lose(s, p, "the client closed")
-        elif a.pc in ("session", "ask", "wait"):
+        elif a.pc in ("session", "ask", "undo", "wait"):
             s = self.end(s, p, "unavailable")
         elif a.pc == "releasing":
             s = self.end(s, p, "released in the background")
@@ -596,12 +625,14 @@ class Client:
         """The timers due now; time does not advance while one is."""
         proc, a, now, tmo = s.procs[p], s.procs[p].acq, s.now, self.cfg.lock_timeout
         o = a.owner
-        if a.pc in ("session", "wait") and self.cfg.modes[p] == "lock" and tmo is not None and now >= tmo:
+        if a.pc in ("session", "undo", "wait") and self.cfg.modes[p] == "lock" and tmo is not None and now >= tmo:
             yield f"a{o} times out: TimeoutError", self.finish(s, p, "timeout")
         if a.pc == "session" and now >= a.t:
             yield f"a{o} finds no session: UnavailableError", self.finish(s, p, "unavailable")
+        if a.pc == "undo" and self.cfg.modes[p] == "try" and now >= self.cfg.session_timeout:
+            yield f"a{o} is out of time: UnavailableError", self.finish(s, p, "unavailable")
         if a.pc == "ask" and now >= a.t:
-            yield f"a{o}'s ACQUIRE times out on c{a.holdings}", self.gave_up(Network.abandon(s, o, "ask"), p)
+            yield f"a{o}'s ACQUIRE gets no answer on c{a.holdings}", self.gave_up(Network.abandon(s, o, "ask"), p)
         if a.pc == "wait" and now >= a.t:
             yield f"a{o} polls again", self.session(s, p)
         if a.pc == "held":
@@ -614,7 +645,8 @@ class Client:
         if a.pc == "releasing" and now >= a.t:
             yield f"a{o}'s RELEASE times out", self.release_failed(s, p)
         for operation, owner, deadline, until in proc.undoing:
-            if now >= deadline:
+            # The request on its way ends first, `Reconciler._due`.
+            if now >= max(deadline, until):
                 yield f"p{p} gives up the {operation} of a{owner}", self.undone(s, p, operation, owner)
             elif now >= until:
                 after = self.undo_again(s, p, operation, owner, deadline)
@@ -777,6 +809,16 @@ def _undoing(s: State, owner: int, operation: str) -> bool:
     return any(task[:2] == (operation, owner) for task in tasks) or Network.pending(s, owner, operation)
 
 
+def piled_up(model: Model, s: State) -> str | None:
+    """A process that undoes more than one owner at once, the lock and the place of each: the new owner of an
+    acquisition asked before the last one was undone, so that the requests of the acquisition add up for as long
+    as no answer comes."""
+    for p, proc in enumerate(s.procs):
+        if len({owner for _, owner, _, _ in proc.undoing}) > 1 or len(proc.undoing) > 2:
+            return f"p{p} undoes {len(proc.undoing)} at once: {[task[:2] for task in proc.undoing]}"
+    return None
+
+
 def abandoned_waiter(model: Model, s: State) -> str | None:
     """A live queue entry of an owner that no acquisition asks as any more, on a connection that stays open, that
     nothing removes. One that lasts no longer than a request does not count: its CANCEL_WAIT was sent until the
@@ -828,6 +870,7 @@ CHECKS: dict[str, Callable[[Model, State], str | None]] = {
     "abandoned waiter": abandoned_waiter,
     "orphan grant": orphan_grant,
     "grant after cleanup": grant_after_cleanup,
+    "undo pile-up": piled_up,
 }
 
 
@@ -836,6 +879,7 @@ class Result:
     states: int = 0
     transitions: int = 0
     seconds: float = 0.0
+    undoing: int = 0  # the most that one process undid at once
     traces: dict[str, list[str]] = field(default_factory=dict)  # the shortest trace of each check that failed
     kinds: dict[str, list[str]] = field(default_factory=dict)  # the shortest of each kind of failure, for reports
     stuck: list[str] | None = None  # a fair continuation that does not end every acquisition
@@ -887,6 +931,7 @@ def explore(cfg: Config, *, liveness: bool = True) -> Result:
     good: set[State] = set()
     while queue:
         s = queue.popleft()
+        result.undoing = max(result.undoing, *(len(proc.undoing) for proc in s.procs))
         for name, check in CHECKS.items():
             if (why := check(model, s)) is not None:
                 kind = f"{name}: {re.sub(r'[0-9]+', '#', why)}"
@@ -915,8 +960,16 @@ def explore(cfg: Config, *, liveness: bool = True) -> Result:
 # - cut-off overlap: a holder cut off from the server cannot know that it lost the lock, as `Lease` documents.
 # - grant after cleanup: a race of the server, which applies an ACQUIRE after the cleanup of its connection.
 # - orphan grant and abandoned waiter: only with `stale_acquires`, when the server applies an ACQUIRE whose caller
-#   gave up after the RELEASE or the CANCEL_WAIT sent to undo it. The lock then stays granted to nobody until its TTL
-#   runs out, or the place in the queue taken until its wait time does; `Acquisition` documents it.
+#   gave up after it answered the RELEASE or the CANCEL_WAIT sent to undo it: the client sends each of them until its
+#   first answer, and nothing after. The lock then stays granted to an owner that nobody asks as, until its TTL runs
+#   out counted from when the server applied the ACQUIRE, or the place in the queue stays taken until its wait time
+#   does; meanwhile the acquisition that gave the owner up waits behind it as a new owner, as every other one does.
+#   `Acquisition` documents it. No other case leaves a lock or a place to nobody on a connection that stays open.
+#
+# No configuration may show an undo pile-up: an acquisition has its ACQUIRE on its way, or the RELEASE and the
+# CANCEL_WAIT that undo its last owner, never both and never those of two owners. The price is the time that a new
+# owner waits while the session answers nothing: until the TTL has passed since the ACQUIRE was sent, and the wait
+# time, instead of one backoff.
 
 _RESIDUAL = {"abandoned waiter", "orphan grant"}
 
@@ -949,8 +1002,8 @@ EXHAUSTIVE_CASES: dict[str, Config] = {
     "two connection losses": Config(horizon=7, drops=2, late=0),
     "connection loss and slow answers": Config(horizon=5, drops=1, late=1, raises=False),
     "three waiters": Config(modes=("lock", "lock", "lock"), horizon=4, drops=1, late=0, raises=False),
-    # An error, a timeout and a close, with a connection loss or with slow answers: with both, even 3 ticks have
-    # more than 4 million states.
+    # An error, a timeout and a close, with a connection loss or with slow answers: with both, 3 ticks did not
+    # finish within three minutes.
     "everything and a connection loss": Config(horizon=6, drops=1, late=0, errors=1, closes=1, lock_timeout=3),
     "everything and slow answers": Config(horizon=6, drops=0, late=1, errors=1, closes=1, lock_timeout=3),
 }
@@ -969,6 +1022,7 @@ def _check(name: str, cfg: Config) -> Result:
     _report(name, result)
     assert "mutual exclusion" not in result.traces, result.traces["mutual exclusion"]
     assert "stale belief" not in result.traces, result.traces["stale belief"]
+    assert "undo pile-up" not in result.traces, result.traces["undo pile-up"]
     assert result.stuck is None, result.stuck
     return result
 
@@ -985,6 +1039,17 @@ def test_lock_protocol(name: str) -> None:
 def test_lock_protocol_exhaustively(name: str) -> None:
     result = _check(name, EXHAUSTIVE_CASES[name])
     assert set(result.traces) <= {"cut-off overlap", "grant after cleanup"} | _RESIDUAL
+
+
+def test_a_session_that_never_answers_has_one_owner_undone_at_a_time() -> None:
+    # One process whose requests get no answer for the whole run, on a connection that stays open: every ACQUIRE
+    # times out, and so does what undoes its owner. A client that asks again as a new owner after each timeout, as
+    # this one did before, has the RELEASE and the CANCEL_WAIT of 3 owners on their way at once from the fourth
+    # tick on, 6 requests sent again every tick, and more the longer the TTL is against the timeout of a request:
+    # its model had 701927 states within 5 ticks where this one has 7898.
+    cfg = Config(modes=("lock",), horizon=8, drops=0, late=8, raises=False, lose_notifications=False)
+    result = _check("a session that never answers", cfg)
+    assert (result.undoing, set(result.traces) - _RESIDUAL) == (2, set())
 
 
 def test_a_server_ttl_cap_below_the_renewal_interval_breaks_mutual_exclusion() -> None:

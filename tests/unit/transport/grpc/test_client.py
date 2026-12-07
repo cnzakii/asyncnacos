@@ -10,7 +10,7 @@ from support.fake_nacos import PORT_OFFSET, FakeNacos
 from support.helpers import FAST, unanswered
 from support.tasks import library_tasks, wait_all_tasks_blocked
 
-from asyncnacos.exceptions import AuthError, ServerError, UnavailableError
+from asyncnacos.exceptions import AuthError, NacosError, ServerError, UnansweredError, UnavailableError
 from asyncnacos.protocol import Request, Resource, Response
 from asyncnacos.protocol.messages.config import (
     ConfigChangeNotifyRequest,
@@ -197,7 +197,7 @@ async def test_a_request_that_is_not_idempotent_is_not_sent_again_after_its_conn
     nacos.handle(ConfigQueryRequest, drop_and_hang)
     with anyio.fail_after(5):
         async with _connect([nacos.address], timeout=3.0) as rpc:
-            with pytest.raises(UnavailableError, match="the server may have handled the request"):
+            with pytest.raises(UnansweredError, match="the server may have handled it"):
                 await rpc.request(ConfigQueryRequest(), resource=_RESOURCE, idempotent=False)
             await nacos.connected(2)
 
@@ -271,9 +271,11 @@ async def test_a_request_on_a_closed_session_raises_unavailable_without_trying_t
             nacos.connections[0].drop()
             await session.wait_closed()
             await nacos.connected(2)
-            with pytest.raises(UnavailableError, match=r"^ConfigQueryRequest lost its connection conn-1 to "):
+            with pytest.raises(UnavailableError, match=r"^ConfigQueryRequest was not sent: .* conn-1 ") as raised:
                 await rpc.request(ConfigQueryRequest(), resource=_RESOURCE, session=session)
 
+    # The server did nothing, which the exception says by its type.
+    assert type(raised.value) is UnavailableError
     assert "ConfigQueryRequest" not in nacos.received_types()
 
 
@@ -292,11 +294,13 @@ async def test_a_request_on_a_session_that_fails_raises_unavailable_without_a_re
         async with _connect([nacos.address]) as rpc, aclosing(rpc.sessions()) as sessions:
             session = await anext(sessions)
             # An unpinned request would be retried until its timeout and then report it.
-            with pytest.raises(UnavailableError, match=r"^ConfigQueryRequest (?!got no answer)"):
+            with pytest.raises(UnavailableError, match=r"^ConfigQueryRequest (?!got no answer)") as raised:
                 await rpc.request(ConfigQueryRequest(), resource=_RESOURCE, session=session)
             await session.wait_closed()
             await nacos.connected(2)
 
+    # A server that no longer knows the connection did nothing; one whose connection dropped may have.
+    assert type(raised.value) is (UnavailableError if cut == "unregistered" else UnansweredError)
     assert nacos.received_types().count("ConfigQueryRequest") == 1
 
 
@@ -493,8 +497,10 @@ async def test_request_without_a_connection_raises_unavailable(nacos: FakeNacos)
         async with _connect([nacos.address]) as rpc:
             nacos.refuse = True
             nacos.connections[0].drop()
-            with pytest.raises(UnavailableError, match=r"HealthCheckRequest got no answer within 0\.3 s"):
+            with pytest.raises(UnavailableError, match=r"HealthCheckRequest was not handled within 0\.3 s") as raised:
                 await rpc.request(HealthCheckRequest(), resource=_RESOURCE, timeout=0.3)
+
+    assert type(raised.value) is UnavailableError
 
 
 async def test_entering_fails_when_no_server_answers_and_leaves_no_task() -> None:
@@ -596,6 +602,33 @@ async def test_passing_health_checks_keep_the_connection(nacos: FakeNacos) -> No
             await nacos.requested(HealthCheckRequest, 2)
 
     assert len(nacos.connections) == 1
+
+
+async def test_a_request_that_waits_for_a_connection_when_the_transport_closes_raises_unavailable(
+    nacos: FakeNacos,
+) -> None:
+    failures: list[NacosError] = []
+
+    async def request(rpc: Rpc) -> None:
+        try:
+            await rpc.request(HealthCheckRequest(), resource=_RESOURCE, timeout=60.0)
+        except NacosError as exc:
+            failures.append(exc)
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as task_group, _connect([nacos.address]) as rpc:
+            async with aclosing(rpc.sessions()) as sessions:
+                session = await anext(sessions)
+            nacos.refuse = True
+            (await nacos.connected()).drop()
+            await session.wait_closed()
+            task_group.start_soon(request, rpc)
+            await anyio.sleep(0.05)
+
+    # Nothing was sent, which the exception says by its type.
+    assert [(type(failure), failure.message) for failure in failures] == [
+        (UnavailableError, "HealthCheckRequest was not handled within 60.0 s: The connection is closed")
+    ]
 
 
 async def test_abilities_raise_unavailable_when_no_session_comes_within_the_timeout(nacos: FakeNacos) -> None:

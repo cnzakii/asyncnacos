@@ -5,15 +5,15 @@ from hypothesis import strategies as st
 from hypothesis.stateful import Bundle, consumes, invariant, precondition, rule
 from support.fake_rpc import FakeRpc
 from support.helpers import unanswered
-from support.stateful import STATEFUL, AsyncMachine
+from support.stateful import STATEFUL, AsyncMachine, Refusals
 
+from asyncnacos.core.reconcile import RESYNC
 from asyncnacos.core.sessions import each_session
-from asyncnacos.exceptions import NacosError, ServerError, UnavailableError
+from asyncnacos.exceptions import NacosError, ServerError, UnansweredError, UnavailableError
 from asyncnacos.naming.models import Instance, ServiceKey
 from asyncnacos.naming.registrations import Registrations, to_wire
 from asyncnacos.protocol import Response
 from asyncnacos.protocol.messages import naming as wire
-from asyncnacos.transport.rpc import Session
 from asyncnacos.utils.backoff import Backoff
 
 _ORDERS, _USERS = ServiceKey(service="orders", group="g"), ServiceKey(service="users", group="g")
@@ -56,10 +56,8 @@ class RegistrationsMachine(AsyncMachine):
 
     A session holds one registration per service, as a connection of a real server does: a register or batch
     request replaces it whole and a deregister request removes it. The machine answers the requests well, or fails
-    them: it refuses them, gives no answer, loses the answer after the request took effect, or holds them until
-    they are answered otherwise, and then lets the newest through first, as a server may handle in any order the
-    requests it has at once. An answer comes once the client follows the session of its request, as one that
-    crosses a network does.
+    them: it refuses them, takes them on no session, loses the answer after the request took effect, or holds them
+    until they are answered otherwise or time out.
     """
 
     blocks = Bundle("blocks")
@@ -67,12 +65,10 @@ class RegistrationsMachine(AsyncMachine):
     def __init__(self) -> None:
         super().__init__()
         self.server: dict[str, dict[ServiceKey, list[wire.Instance]]] = {}
-        self.followed: dict[str, anyio.Event] = {}
-        # The services that the pinned bug may leave on a session: a block left them by an exception while no
-        # session was there, and a request then waiting for one may register them on the next.
         self.opened: list[_Block] = []
         self.how = "well"
         self.held: list[anyio.Event] = []
+        self.refusals = Refusals(RESYNC - _BACKOFF.maximum)
         # Whether nothing failed since the last `quiesce`.
         self.clean = True
 
@@ -124,11 +120,10 @@ class RegistrationsMachine(AsyncMachine):
     @rule()
     def connect(self) -> None:
         async def connect() -> None:
-            session = self.fake.connect()
-            self.server[session.id] = {}
-            self.followed[session.id] = anyio.Event()
+            self.server[self.fake.connect().id] = {}
 
         self.run(connect())
+        self.refusals.clear()
 
     @precondition(lambda self: self.fake.session is not None)
     @rule()
@@ -138,15 +133,19 @@ class RegistrationsMachine(AsyncMachine):
 
         self.run(drop())
 
-    @rule(seconds=st.sampled_from([0.5, 1.0, 2.0, 4.0]))
+    @rule(seconds=st.sampled_from([0.5, 1.0, 2.0, 4.0, RESYNC]))
     def wait(self, seconds: float) -> None:
         self.advance(seconds)
 
     @rule()
     def quiesce(self) -> None:
-        """Once nothing fails, one longest backoff brings the session to the union of the open blocks."""
+        """Once nothing fails, one interval brings the session to the union of the open blocks.
+
+        That is the longest that a service waits for its next request: one that the server kept refusing is tried
+        again only then.
+        """
         self.answer("well")
-        self.advance(_BACKOFF.maximum)
+        self.advance(RESYNC)
         self.clean = True
 
     @invariant()
@@ -160,17 +159,15 @@ class RegistrationsMachine(AsyncMachine):
             if block.state in ("entering", "inside"):
                 for instance in map(_sent, block.instances):
                     union.setdefault(block.key, {})[_identity(instance)] = instance
-        holds = dict(self.server[session.id])
+        # But for the services that the server refused to deregister for so long that the client gave them up.
+        kept = self.refusals.given_up - set(union)
+        holds = {key: held for key, held in self.server[session.id].items() if key not in kept}
         assert {key: {_identity(instance): instance for instance in held} for key, held in holds.items()} == union
         assert all(len(holds[key]) == len(union[key]) for key in holds), f"An instance is held twice: {holds}"
 
     async def _serve(self) -> None:
-        async def follow(session: Session) -> None:
-            self.followed[session.id].set()
-            await self.registrations.serve(session)
-
         async with self.fake.open(unanswered) as rpc:
-            await each_session(rpc, follow)
+            await each_session(rpc, self.registrations.serve)
 
     async def _hold(self, block: _Block) -> None:
         try:
@@ -183,7 +180,7 @@ class RegistrationsMachine(AsyncMachine):
         except _Left:
             pass
         except NacosError as exc:
-            # Only entering fails a block, with what the server answered.
+            # Only entering fails a block, with what the server answered or for want of an answer in time.
             if block.state != "entering":
                 self.problem(f"A block of {block.key.service} got {exc!r} after it had entered")
         finally:
@@ -202,20 +199,22 @@ class RegistrationsMachine(AsyncMachine):
         # The fake records a request, then answers it before awaiting anything, so the last one is this one.
         session = self.fake.sent[-1].session
         key = ServiceKey(service=request.service_name or "", group=request.group_name or "")
-        await self.followed[session].wait()
         if self.how == "held":
             self.held.append(held := anyio.Event())
             await held.wait()
         error = self.how
         if error == "refused":
+            if not instances:
+                self.refusals.refused(key, self.now)
             return ServerError("refused", code=500)
         if error == "down":
             return UnavailableError("down")
+        self.refusals.answered(key)
         if instances:
             self.server[session][key] = instances
         else:
             self.server[session].pop(key, None)
-        return UnavailableError("the answer was lost") if error == "lost" else None
+        return UnansweredError("the answer was lost") if error == "lost" else None
 
 
 def _sent(instance: Instance) -> wire.Instance:

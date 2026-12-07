@@ -8,9 +8,10 @@ from contextlib import asynccontextmanager
 
 import anyio
 import anyio.lowlevel
-from anyio.abc import TaskGroup
+import msgspec
 
-from asyncnacos.exceptions import AuthError, LockLostError, NacosError, UnsupportedError
+from asyncnacos.core.reconcile import Reconciler
+from asyncnacos.exceptions import LockLostError, NacosError, UnansweredError, UnsupportedError
 from asyncnacos.protocol import Resource
 from asyncnacos.protocol.messages.lock import (
     LockInstance,
@@ -23,13 +24,26 @@ from asyncnacos.transport.rpc import Rpc, Session
 from asyncnacos.utils.backoff import Backoff
 from asyncnacos.utils.failure import report_failure, report_recovery
 
-__all__ = ["UNSUPPORTED", "Holdings", "Lease", "hold", "operate", "outcome"]
+__all__ = ["UNSUPPORTED", "Holdings", "Lease", "Undo", "hold", "operate", "outcome"]
 
 _logger = logging.getLogger(__name__)
 
 UNSUPPORTED = "The server does not support locks, which need Nacos 3.3 or later"
 
-_ACTIONS = {LockOperation.RELEASE: "release lock", LockOperation.CANCEL_WAIT: "leave the queue of lock"}
+
+class Undo(msgspec.Struct, frozen=True):
+    """What the server may hold for an owner that gave up, the key under which a Reconciler takes it back.
+
+    Attributes:
+        operation: What takes it back: RELEASE for a lock, CANCEL_WAIT for a place in the queue.
+        instance: The lock and the owner.
+    """
+
+    operation: LockOperation
+    instance: LockInstance
+
+    def __repr__(self) -> str:
+        return f"owner {self.instance.owner} of lock {self.instance.key} ({self.operation.value})"
 
 
 async def operate(
@@ -57,41 +71,37 @@ class Holdings:
     Every operation on an owner goes on the session that its acquisition was sent on, so an answer certainly came
     on it. The server frees the locks of a connection and drops its waiters when the connection closes, so `end`
     voids all of it at once: every lease still held is lost, every waiting acquisition wakes to join the queue of
-    the next session, and what was being undone is dropped with the tasks of the session.
+    the next session, and what was being undone is forgotten with the session.
 
-    `undo` takes back what the server may hold for an owner that gave up: a lock with a RELEASE, a place in the
+    `undo` declares that the server holds nothing for an owner that gave up, which the Reconciler of the locks
+    makes true as it does any released key, by its one failure policy: a lock with a RELEASE, a place in the
     queue with a CANCEL_WAIT. The server checks both against the owner, so they change nothing when it holds
-    nothing. Each is sent in a task of its own, so that none waits for another, and is retried with the backoff
-    after every failure, an error of the server such as a Raft write that timed out included, until the server
-    keeps nothing of the owner anyway. Only a refused permission is final: it is reported once and dropped.
+    nothing. Each is sent on its own, so that none waits for another, until the server answers it or keeps
+    nothing of the owner anyway.
 
     Attributes:
         session: The session.
         leases: The leases acquired on the session and still held.
         waiters: The owners that may wait in the queue of the session, each with the event that wakes its
             acquisition, which a notification of the server sets, as does the end of the session.
-        ended: Whether the session ended, or the client closed: the holdings then undo nothing more.
+        ended: Set once the session ended, or the client closed: the holdings then undo nothing more.
     """
 
-    def __init__(self, rpc: Rpc, session: Session, tasks: TaskGroup, *, backoff: Backoff) -> None:
+    def __init__(self, session: Session, undoing: Reconciler[Undo, None]) -> None:
         """Prepare to hold; nothing is sent until `undo`.
 
         Args:
-            rpc: The transport.
-            session: The session, one that `rpc` yielded.
-            tasks: Where the undoing runs: a task group that is cancelled when the session ends.
-            backoff: The delays between the attempts to undo.
+            session: The session.
+            undoing: What takes back the locks and the places of the client, served on `session`.
         """
         self.session = session
         self.leases: set[Lease] = set()
         self.waiters: dict[str, anyio.Event] = {}
-        self.ended = False
-        self._rpc = rpc
-        self._tasks = tasks
-        self._backoff = backoff
+        self.ended = anyio.Event()
+        self._undoing = undoing
 
-    def undo(self, instance: LockInstance, operation: LockOperation, deadline: float) -> None:
-        """Send `operation` for the owner of `instance` in the background while the session lasts; never waits.
+    def undo(self, instance: LockInstance, operation: LockOperation, deadline: float) -> Undo:
+        """Have `operation` sent for the owner of `instance` in the background while the session lasts; never waits.
 
         Args:
             instance: The lock, and the owner that may hold it or wait for it.
@@ -99,42 +109,35 @@ class Holdings:
             deadline: When the server keeps nothing of the owner anyway, on the clock of AnyIO: the
                 TTL after the last request that may have granted or renewed the lock was sent, or the wait time
                 after the last one that may have queued the owner.
+
+        Returns:
+            What is being undone, for `undone`.
         """
-        if not self.ended and anyio.current_time() < deadline:
-            self._tasks.start_soon(self._undo, instance, operation, deadline)
+        undo = Undo(operation, instance)
+        if not self.ended.is_set() and anyio.current_time() < deadline:
+            self._undoing.mark(undo, until=deadline)
+        return undo
+
+    async def undone(self, *undos: Undo) -> None:
+        """Return once the server did each of `undos`, or keeps nothing of it anyway.
+
+        That is when the Reconciler gave it up, when its deadline passed and when the session ended.
+        """
+        for undo in undos:
+            await self._undoing.settled(undo, patient=True)
 
     def end(self, reason: str) -> None:
         """Lose every lease still held for `reason` and wake every waiter; never waits."""
-        self.ended = True
+        self.ended.set()
         for lease in list(self.leases):
             lease._lose(reason)
         for woken in self.waiters.values():
             woken.set()
 
-    async def _undo(self, instance: LockInstance, operation: LockOperation, deadline: float) -> None:
-        # The end of the session may be what made the owner give up: it then drops this task before it fails.
-        await anyio.lowlevel.checkpoint_if_cancelled()
-        action = f"{_ACTIONS[operation]} {instance.key}"
-        delays = self._backoff.delays()
-        with anyio.move_on_after(deadline - anyio.current_time()):
-            while True:
-                try:
-                    await operate(self._rpc, self.session, instance, operation)
-                except AuthError as exc:
-                    report_failure(exc, f"{action}; the server undoes it in time")
-                    return
-                except Exception as exc:
-                    delay = next(delays)
-                    report_failure(exc, action, delay)
-                    await anyio.sleep(delay)
-                else:
-                    report_recovery()
-                    return
-        _logger.warning("Gave up trying to %s; the server undoes it in time", action)
-
 
 class _State(enum.Enum):
-    """Whether a lease is held; RELEASED and LOST are final."""
+    """Whether a lease is held; LOST is final, and RELEASED turns LOST only when the server answers its release
+    that the client did not hold the lock any more."""
 
     HELD = "held"
     RELEASED = "released"
@@ -212,8 +215,9 @@ class Lease:
         background while the connection that acquired the lock stays open, until the lock would have expired.
 
         Raises:
-            LockLostError: The lease was lost, or its TTL has run out, on this call and every later one; the server
-                may have given the lock to another owner.
+            LockLostError: The lease was lost, its TTL has run out, or the server answers that the client did not
+                hold the lock any more, on this call and every later one; the server may have given the lock to
+                another owner.
         """
         if self._state is _State.HELD and not self.held:
             # Its TTL ran out before its renewal could notice, as while a blocking call kept the event loop busy.
@@ -234,8 +238,9 @@ class Lease:
             if result is None:
                 self._release_later()
         if result is not None and not result.success:
-            reason = f": {result.error_message}" if result.error_message else ""
-            raise LockLostError(f"Lock {self.key} was lost before its release{reason}")
+            detail = f": {result.error_message}" if result.error_message else ""
+            self._leave(_State.LOST, f"the server did not hold it for this client at its release{detail}")
+            raise LockLostError(f"Lock {self.key} was lost: {self._reason}")
 
     def __repr__(self) -> str:
         return f"Lease({self.key!r}, {self._state.value})"
@@ -270,6 +275,12 @@ class Lease:
                     delays = backoff.delays()
 
     async def _renew(self) -> None:
+        """Send one renewal, which keeps the lease for its TTL or loses it, as the server answers.
+
+        Raises:
+            UnansweredError: No answer came before the TTL ran out.
+            NacosError: The renewal failed otherwise; see `Rpc.request`.
+        """
         sent = self._sent = anyio.current_time()
         # The server frees the lock at the deadline whatever happens to a request still on its way.
         with anyio.move_on_after(self._expires - sent):
@@ -278,6 +289,8 @@ class Lease:
                 self._expires = sent + self._ttl
             else:
                 self._lose("the server says that this client no longer holds it")
+            return
+        raise UnansweredError(f"The renewal of lock {self.key} got no answer before its TTL ran out")
 
     def _lose(self, reason: str) -> None:
         # Only a held lease is lost: one that left HELD has left its holdings and stopped its renewal.
@@ -296,7 +309,7 @@ class Lease:
             self._release_later()
 
     def _leave(self, state: _State, reason: str = "") -> None:
-        """Leave HELD for `state`, the one transition of a lease; a loss also cancels the block that holds it."""
+        """Leave for `state`, the one transition of a lease; a loss also cancels the block that holds it."""
         self._state = state
         self._reason = reason
         self._renewal.cancel()

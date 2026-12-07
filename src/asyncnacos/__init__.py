@@ -17,6 +17,7 @@ from .exceptions import (
     NacosError,
     ProtocolError,
     ServerError,
+    UnansweredError,
     UnavailableError,
     UnsupportedError,
 )
@@ -57,6 +58,7 @@ __all__ = [
     "StaticServers",
     "Storage",
     "StorageKey",
+    "UnansweredError",
     "UnavailableError",
     "UnsupportedError",
     "__version__",

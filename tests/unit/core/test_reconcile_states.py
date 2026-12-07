@@ -7,11 +7,11 @@ import anyio.lowlevel
 from hypothesis import strategies as st
 from hypothesis.stateful import initialize, invariant, precondition, rule
 from support.fake_rpc import FakeRpc
-from support.stateful import STATEFUL, AsyncMachine
+from support.stateful import STATEFUL, AsyncMachine, Refusals
 
 from asyncnacos.core.reconcile import RESYNC, Reconciler
 from asyncnacos.core.sessions import each_session
-from asyncnacos.exceptions import NacosError, ServerError, UnavailableError
+from asyncnacos.exceptions import NacosError, ServerError, UnansweredError, UnavailableError
 from asyncnacos.transport.rpc import Session
 from asyncnacos.utils.backoff import Backoff
 
@@ -22,6 +22,7 @@ _CHECK = "the check"
 _TARGETS = _KEYS | st.just(_CHECK)
 # Delays that the clock holds exactly, so that a retry is due at a time the machine can name.
 _BACKOFF = Backoff(initial=1, maximum=4, jitter=0)
+_TIMEOUT = 2.0
 
 
 class ReconcilerMachine(AsyncMachine):
@@ -29,8 +30,8 @@ class ReconcilerMachine(AsyncMachine):
 
     A wanted value is the number of the change that set it, so values only grow. A sync, like a request, reaches
     the server after a checkpoint. The machine answers the syncs of each key, and the checks, well, or fails them:
-    it holds them until they are answered otherwise, refuses them, gives no answer, or loses the answer after the
-    sync took effect.
+    it holds them until they are answered otherwise, refuses them, takes them on no session, or loses the answer
+    after the sync took effect.
     """
 
     def __init__(self) -> None:
@@ -42,10 +43,8 @@ class ReconcilerMachine(AsyncMachine):
         self.held: dict[int | str, anyio.Event] = {}
         # The keys that a failure, a held sync or an unnoticed loss may keep from what is wanted, until their retry.
         self.behind: set[int | str] = set()
+        self.refusals = Refusals(RESYNC - _BACKOFF.maximum)
         self.resync: float | None = None
-        # Whether a sync raised UnavailableError, as when no server answers: the reconciler then waits for a backoff
-        # of its own before the next sync of any key, which a wait of the longest backoff outlasts.
-        self.paused = False
 
     @initialize(check=st.booleans(), refresh=st.booleans())
     def start(self, check: bool, refresh: bool) -> None:
@@ -58,6 +57,7 @@ class ReconcilerMachine(AsyncMachine):
             self._sync,
             self.wanted,
             action="sync",
+            release="release",
             backoff=_BACKOFF,
             refresh=refresh,
             check=self._check if check else None,
@@ -81,19 +81,19 @@ class ReconcilerMachine(AsyncMachine):
 
     @rule(key=_KEYS)
     def send(self, key: int) -> None:
-        """An owner changes what is wanted of `key` and sends it itself inside `changing(key)`.
+        """An owner changes what is wanted of `key` and awaits the outcome of its change, as a block that registers.
 
-        So a block that registers does. The machine never holds such a request, and `changing` leaves one that fails
-        to the reconciler.
+        Once `settled` returns, the session holds the change, or a later one.
         """
         self.changes += 1
         self.wanted[key] = self.changes
 
         async def send() -> None:
-            self.spawn(self._send, key)
+            self.reconciler.mark(key)
+            self.spawn(self._await_settled, key, self.changes)
 
         self.run(send())
-        if key not in self.failing and not self._round_may_end_early():
+        if key not in self.failing and not self._all_may_fail():
             self.behind.discard(key)
 
     @rule(key=_KEYS, told=st.booleans())
@@ -132,6 +132,7 @@ class ReconcilerMachine(AsyncMachine):
         self.run(connect())
         # A new session is sent every wanted key at once, and holds nothing else.
         self.behind.clear()
+        self.refusals.clear()
 
     @precondition(lambda self: self.fake.session is not None)
     @rule()
@@ -144,41 +145,44 @@ class ReconcilerMachine(AsyncMachine):
     @rule(seconds=st.sampled_from([0.5, 1.0, 2.0, 4.0, RESYNC]))
     def wait(self, seconds: float) -> None:
         self.advance(seconds)
-        if seconds >= _BACKOFF.maximum:
-            self.paused = False
 
     @rule()
     def quiesce(self) -> None:
-        """Once nothing fails, one longest backoff and one resync bring the session to what is wanted."""
+        """Once nothing fails, one interval brings the session to what is wanted.
+
+        That is the longest that a key waits for its next sync: one that the server kept refusing is tried again
+        only then.
+        """
         for what in list(self.failing):
             self.answer(what, "well")
-        self.advance(max(_BACKOFF.maximum, self.resync or 0))
-        self.paused = False
+        self.advance(RESYNC)
         self.behind.clear()
 
     @invariant()
     def the_session_holds_what_is_wanted_of_every_key_that_nothing_holds_back(self) -> None:
-        """A refusal holds back its own key alone; a held sync, a failed check or no answer may hold back all."""
-        if self._round_may_end_early():
+        """A failure holds back its own key alone; only a check that fails may hold back all."""
+        if self._all_may_fail():
             self.behind.update(_ALL)
         self.behind.update(self.failing)
         session = self.fake.session
         if session is not None:
             holds = self.server[session.id]
-            due = [key for key in _ALL if key not in self.behind]
+            # But for what the server refused to release for so long that the client gave it up.
+            kept = self.refusals.given_up - set(self.wanted)
+            due = [key for key in _ALL if key not in self.behind and key not in kept]
             assert {key: holds.get(key) for key in due} == {key: self.wanted.get(key) for key in due}
 
-    def _round_may_end_early(self) -> bool:
-        return self.paused or _CHECK in self.failing or not set(self.failing.values()) <= {"refused"}
+    def _all_may_fail(self) -> bool:
+        return _CHECK in self.failing
 
     def _mark(self, key: int) -> None:
-        """Mark `key`, which is synced before anything else happens unless it fails or its round may end early."""
+        """Mark `key`, which is synced before anything else happens unless it fails, or the check that covers it."""
 
         async def mark() -> None:
             self.reconciler.mark(key)
 
         self.run(mark())
-        if key not in self.failing and not self._round_may_end_early():
+        if key not in self.failing and not self._all_may_fail():
             self.behind.discard(key)
 
     async def _sync(self, session: Session, key: int, value: int | None) -> None:
@@ -186,31 +190,25 @@ class ReconcilerMachine(AsyncMachine):
         if (held := self.held.get(key)) is not None:
             await held.wait()
         error = self.failing.get(key)
-        # "down" and "lost" both raise UnavailableError.
-        self.paused = self.paused or error in ("down", "lost")
+        if error == "refused" and value is None:
+            self.refusals.refused(key, self.now)
         if error in ("refused", "down"):
             raise _error(error)
         if session is not self.fake.session:
             self.problem(f"A sync of {key} took effect on {session.id} after it ended")
+        self.refusals.answered(key)
         self._take(session, key, value)
         if error is not None:
             raise _error(error)
 
-    async def _send(self, key: int) -> None:
+    async def _await_settled(self, key: int, change: int) -> None:
         try:
-            async with self.reconciler.changing(key):
-                await anyio.lowlevel.checkpoint()
-                session = self.fake.session
-                if session is None:
-                    raise UnavailableError("no session")
-                error = self.failing.get(key)
-                if error in ("refused", "down"):
-                    raise _error(error)
-                self._take(session, key, self.wanted.get(key))
-                if error == "lost":
-                    raise _error(error)
+            await self.reconciler.settled(key, _TIMEOUT)
         except NacosError:
-            pass
+            return
+        session = self.fake.session
+        if session is not None and key in self.wanted and self.server[session.id].get(key, 0) < change:
+            self.problem(f"Change {change} of {key} was settled before {session.id} held it")
 
     def _take(self, session: Session, key: int, value: int | None) -> None:
         """Make `session` hold `value` of `key`, which must not be older than what it holds."""
@@ -222,7 +220,7 @@ class ReconcilerMachine(AsyncMachine):
         else:
             holds[key] = value
 
-    async def _check(self, session: Session, values: Mapping[int, int | None]) -> Iterable[int]:
+    async def _check(self, session: Session, values: Mapping[int, int]) -> Iterable[int]:
         await self._arrive(session, "check")
         if (held := self.held.get(_CHECK)) is not None:
             await held.wait()
@@ -238,7 +236,9 @@ class ReconcilerMachine(AsyncMachine):
 
 
 def _error(name: str) -> NacosError:
-    return ServerError("refused", code=500) if name == "refused" else UnavailableError(name)
+    if name == "refused":
+        return ServerError("refused", code=500)
+    return UnavailableError(name) if name == "down" else UnansweredError(name)
 
 
 ReconcilerMachine.TestCase.settings = STATEFUL

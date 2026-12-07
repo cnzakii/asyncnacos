@@ -73,10 +73,13 @@ class _Attempt:
         # When its last request for the lock was sent.
         self.asked = -math.inf
         self.owner: str | None = None
+        self.owners: set[str] = set()
         self.lease: Lease | None = None
-        # Whether its lease said held when last looked at, and whether the test called its `release`.
+        # Whether its lease said held when last looked at, whether the test called its `release`, and whether the
+        # server then answered that the client did not hold the lock any more, which loses the lease.
         self.was_held = True
         self.released = False
+        self.refused = False
         self.state = "trying"
         self.how = ""
         self.leave = anyio.Event()
@@ -122,6 +125,8 @@ class LocksMachine(AsyncMachine):
         self.freed: dict[str, float] = {}
         # The owners whose request to leave the queue the machine failed.
         self.excused: set[str] = set()
+        # The owner and the operation of each request that the client still waits for.
+        self.flying: dict[int, tuple[str, LockOperation]] = {}
         self.closes = False
         self.closed_at: float | None = None
         # Whether nothing failed, no lock was freed early and a session was there since the last `quiesce`.
@@ -164,11 +169,8 @@ class LocksMachine(AsyncMachine):
         self._expire()
         free = key not in self.server.holders
         contended = any(other.key == key and other.state == "trying" for other in self.everything)
-        if entry in ("lock", "acquire"):
-            limit = math.inf if timeout is None else timeout
-        else:
-            # The client first looks for a session, for as long as a request takes, then allows its timeout.
-            limit = _TIMEOUT if self.fake.session is not None else _REQUEST + _TIMEOUT
+        # Its own timeout, or that of the client for one that does not wait, a look for a session included.
+        limit = (math.inf if timeout is None else timeout) if entry in ("lock", "acquire") else _TIMEOUT
 
         async def start() -> _Attempt:
             attempt = _Attempt(entry, key, ttl, renew, timeout, shielded, self.now + limit)
@@ -310,11 +312,18 @@ class LocksMachine(AsyncMachine):
 
     @invariant()
     def an_acquisition_has_its_answer_within_its_limit(self) -> None:
-        """Its own timeout, or that of the client for one that does not wait; a request on its way ends first."""
+        """Its own timeout, or that of the client for one that does not wait, which cuts a request on its way."""
         for attempt in self.everything:
             answered = self.now if attempt.answered is None else attempt.answered
-            limit = max(attempt.limit, attempt.asked + _REQUEST)
-            assert answered <= limit, f"{attempt.entry} of {attempt.key} took until {answered}, beyond {limit}"
+            assert answered <= attempt.limit, f"{attempt.entry} of {attempt.key} took until {answered}"
+
+    @invariant()
+    def an_acquisition_has_no_more_than_its_request_or_what_undoes_one_owner_on_its_way(self) -> None:
+        """A new owner asks only once the last one is undone, so the requests of an acquisition never add up."""
+        for attempt in self.everything:
+            if attempt.state == "trying":
+                flying = [operation for owner, operation in self.flying.values() if owner in attempt.owners]
+                assert len(flying) <= 2, f"{attempt.entry} of {attempt.key} has on their way: {flying}"
 
     @invariant()
     def closing_the_client_ends_every_lease_and_every_acquisition(self) -> None:
@@ -392,8 +401,8 @@ class LocksMachine(AsyncMachine):
             raise _Left
 
     async def _release(self, attempt: _Attempt, lease: Lease, cancelled: bool) -> None:
-        released, held = attempt.released, lease.held
-        # Releasing a held lease releases it, even when the call is cancelled or the server refuses it.
+        released, held, refused = attempt.released, lease.held, attempt.refused
+        # Releasing a held lease releases it, even when the call is cancelled.
         attempt.released = released or held
         with anyio.CancelScope() as scope:
             if cancelled:
@@ -401,12 +410,15 @@ class LocksMachine(AsyncMachine):
             try:
                 await lease.release()
             except LockLostError:
-                # A lost lease raises on every release; a held one only when the server freed its lock without
-                # telling, and refuses the release; a released one never.
-                if released or (held and attempt.owner not in self.freed):
+                # A lost lease raises on every release. A held one is lost by its release only when the server
+                # freed its lock without telling and refuses the release, and it then raises on every later one.
+                # A released one never raises.
+                if held and attempt.owner in self.freed:
+                    attempt.refused = True
+                elif held or (released and not attempt.refused):
                     self.problem(f"The release of {lease!r} raised LockLostError: released {released}, held {held}")
             else:
-                if not released and not held:
+                if (not released and not held) or refused:
                     self.problem(f"A release of {lease!r}, which was lost, raised nothing")
 
     def _expire(self) -> None:
@@ -421,7 +433,7 @@ class LocksMachine(AsyncMachine):
     async def _operate(self, request: LockOperationRequest) -> LockOperationResponse | NacosError:
         instance = request.lock_instance or LockInstance()
         operation = request.lock_operation_enum or _ACQUIRE
-        key, owner = instance.key or "", instance.owner or ""
+        owner = instance.owner or ""
         # The fake records a request, then answers it before awaiting anything, so the last one is this one.
         session = self.fake.sent[-1].session
         self._expire()
@@ -430,6 +442,17 @@ class LocksMachine(AsyncMachine):
             self.problem("An acquisition was sent from a task that its caller did not start: whose owner is it?")
         elif operation is _ACQUIRE and attempt is not None:
             attempt.owner, attempt.asked = owner, self.now
+            attempt.owners.add(owner)
+        self.flying[id(request)] = (owner, operation)
+        try:
+            return await self._answer(request, instance, operation, session)
+        finally:
+            del self.flying[id(request)]
+
+    async def _answer(
+        self, request: LockOperationRequest, instance: LockInstance, operation: LockOperation, session: str
+    ) -> LockOperationResponse | NacosError:
+        key, owner = instance.key or "", instance.owner or ""
         if operation is _ACQUIRE:
             # What is unknown is the outcome of the latest acquisition of the owner, such as a poll of a waiter.
             self.asked[owner] = session
@@ -520,5 +543,21 @@ def test_a_block_cancelled_from_outside_whose_body_runs_on_does_not_hold_its_lea
         state.finish(attempt=block, how="by a cancellation")
         state.wait(seconds=3.0)
         state.a_lease_is_held_only_while_the_server_holds_its_lock_for_its_owner()
+    finally:
+        state.teardown()
+
+
+def test_an_acquisition_without_answers_whose_undoing_the_server_refuses_still_undoes_one_owner_at_a_time() -> None:
+    state = LocksMachine()
+    try:
+        state.answer(operation=_ACQUIRE, how="held")
+        state.answer(operation=_RELEASE, how="refused")
+        state.attempt(entry="lock", key="a", ttl=3.0, renew=False, timeout=None, shielded=False)
+        # Long enough for a client that took a refusal for an answer to ask as three owners.
+        for _ in range(4):
+            state.wait(seconds=0.25)
+        state.answer(operation=_RELEASE, how="held")
+        state.wait(seconds=0.25)
+        state.an_acquisition_has_no_more_than_its_request_or_what_undoes_one_owner_on_its_way()
     finally:
         state.teardown()

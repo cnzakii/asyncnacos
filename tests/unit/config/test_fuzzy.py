@@ -210,15 +210,16 @@ async def test_a_watch_started_after_a_refusal_watches_afresh_while_the_refused_
                 watches.synced(_sync(("app1+g", "ADD_CONFIG")))
                 first = await anext(new)
                 fake.connect(abilities=_FUZZY)
-                await fake.requested(ConfigFuzzyWatchRequest, 5)
+                await fake.requested(ConfigFuzzyWatchRequest, 4)
                 await wait_all_tasks_blocked()
         await wait_all_tasks_blocked()
 
     assert first == _event("added", "app1")
+    # The new watch takes the place of the refused one before its cancellation is sent, so the pattern is
+    # watched again without one; a refused watch that nothing follows is still cancelled.
     assert _watches(fake) == [
         ("session-1", "WATCH", True, []),
         ("session-2", "WATCH", True, []),
-        ("session-2", "CANCEL_WATCH", False, None),
         ("session-2", "WATCH", True, []),
         ("session-3", "WATCH", True, ["app1+g"]),
         ("session-3", "CANCEL_WATCH", False, None),

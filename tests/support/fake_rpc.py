@@ -10,7 +10,7 @@ from typing import Any, TypeVar, cast
 import anyio
 import msgspec
 
-from asyncnacos.exceptions import NacosError, UnavailableError
+from asyncnacos.exceptions import NacosError, UnansweredError, UnavailableError
 from asyncnacos.protocol import Request, Resource, Response
 from asyncnacos.transport.rpc import PushHandler, Session, check_response
 from asyncnacos.utils.latest import Latest
@@ -81,8 +81,9 @@ class FakeRpc:
     A request waits for a session within its timeout, as the real transport does, is recorded in `sent`, and is
     answered with the scripted answer of its type, or with a default instance of its response type. A response is
     checked as the real transport checks it, so a scripted failure raises AuthError or ServerError. A request sent
-    on a given session raises UnavailableError, without waiting for its answer, as soon as that session ends;
-    any other request is answered whatever happens to the session it was sent on. Pushes go to the handler given
+    on a given session raises UnansweredError, without waiting for its answer, as soon as that session ends, and
+    UnavailableError when the session had ended before; any other request is answered whatever happens to the
+    session it was sent on. A request that got no answer within its timeout raises UnansweredError. Pushes go to the handler given
     to `open`.
 
     Attributes:
@@ -176,12 +177,19 @@ class FakeRpc:
         """Answer a request; see `Rpc.request`. The fake never sends a request again, idempotent or not."""
         limit = self._timeout if timeout is None else timeout
         sent = Sent(message=message, resource=resource, session="", headers=dict(headers or {}), idempotent=idempotent)
+        arrived = False
         with anyio.move_on_after(limit):
-            if session is None:
-                return check_response(message, await self._answer(await self._wait_session(), sent))
             # The sessions of this fake are FakeSessions.
-            return check_response(message, await self._answer_on(cast(FakeSession, session), sent))
-        raise UnavailableError(f"{type(message).__name__} got no answer within {limit} s: no session")
+            target = await self._wait_session() if session is None else cast(FakeSession, session)
+            if target.closed:
+                raise UnavailableError(f"{type(message).__name__} was not sent: its session {target.id} ended")
+            arrived = True
+            if session is None:
+                return check_response(message, await self._answer(target, sent))
+            return check_response(message, await self._answer_on(target, sent))
+        if arrived:
+            raise UnansweredError(f"{type(message).__name__} got no answer within {limit} s")
+        raise UnavailableError(f"{type(message).__name__} was not handled within {limit} s: no session")
 
     async def sessions(self) -> AsyncGenerator[Session]:
         """Iterate over the current session and each new one; see `Rpc.sessions`."""
@@ -210,15 +218,14 @@ class FakeRpc:
 
     async def _answer_on(self, session: FakeSession, sent: Sent) -> Response:
         with anyio.CancelScope() as cut:
+            session._requests[cut] = None
+            try:
+                response = await self._answer(session, sent)
+            finally:
+                session._requests.pop(cut, None)
             if not session.closed:
-                session._requests[cut] = None
-                try:
-                    response = await self._answer(session, sent)
-                finally:
-                    session._requests.pop(cut, None)
-                if not session.closed:
-                    return response
-        raise UnavailableError(f"{type(sent.message).__name__} lost its session {session.id}")
+                return response
+        raise UnansweredError(f"{type(sent.message).__name__} lost its session {session.id}")
 
     async def _respond(self, message: Request[Any]) -> Response:
         answer = self._answers.get(type(message), message.response_type())

@@ -158,7 +158,7 @@ await config.remove("app.yaml")
 
 The server may acknowledge a publish some tens to hundreds of milliseconds
 before a read sees it. A publish with `cas_md5` whose connection fails raises
-`UnavailableError` without being sent again, because the server may have
+`UnansweredError` without being sent again, because the server may have
 written it; read the configuration to find out.
 
 ### Watch
@@ -340,6 +340,8 @@ its block raises `RuntimeError`. Everything else derives from `NacosError`:
 | Exception          | Raised when                                                     |
 | ------------------ | --------------------------------------------------------------- |
 | `UnavailableError` | No server answered within the timeout.                          |
+| `UnansweredError`  | A request was sent and got no answer, so the server may have    |
+|                    | handled it; an `UnavailableError`.                              |
 | `AuthError`        | Login failed, or the server refused the credentials or access.  |
 | `ServerError`      | The server answered a request with another failure.             |
 | `ConflictError`    | A compare-and-swap publish found other content.                 |

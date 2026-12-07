@@ -28,6 +28,9 @@ User-visible changes to asyncnacos are recorded here.
 - Username and password or access-key authentication, static server lists or
   an address server, TLS, local snapshots and failover files.
 - Support for Nacos 2.3 to 2.5 and 3.0 to 3.3 on CPython 3.11 to 3.14.
+- `UnansweredError`, an `UnavailableError` for a request that was sent and got
+  no answer, so that the server may have handled it. `UnavailableError` raised
+  as itself now says that the server did nothing.
 
 ### Changed
 
@@ -37,6 +40,13 @@ User-visible changes to asyncnacos are recorded here.
 - `Storage.save_snapshot` raises `OSError` when the write fails, as
   `FileStorage` now does instead of logging it; the client logs the failure and
   saves the value again the next time the server sends it.
+- Entering `watch` waits for the server to listen to the configuration as well
+  as for its first read, and entering `watch`, `subscribe`, `fuzzy_watch` or
+  `register` while the client reconnects waits for the next connection, all
+  within the timeout.
+- A watch, subscription, registration or fuzzy watch that the server refuses
+  for 3 minutes is tried again only every 3 minutes, with a warning each time,
+  instead of every 5 seconds.
 
 ### Fixed
 
@@ -61,8 +71,15 @@ User-visible changes to asyncnacos are recorded here.
   registered after its `register` block had left, or a subscription without
   pushes, until the connection closed.
 - `publish` with `cas_md5` is not sent again when the connection fails after
-  the request was sent: it raises `UnavailableError`, since the outcome is
+  the request was sent: it raises `UnansweredError`, since the outcome is
   unknown, instead of `ConflictError` for a write that succeeded.
+- A configuration that the server refuses to listen to, such as one whose data
+  id it does not accept, no longer keeps every other watch of the client from
+  being listened to after a reconnection.
+- A deregistration, unsubscription or end of a watch that the server refuses
+  is given up after 3 minutes with one warning, instead of being sent every
+  5 seconds until the connection closes; its log line no longer names a
+  registration.
 - Failover data that cannot be read, or that a configuration filter fails on,
   no longer keeps the other watched keys from their failover data; the log
   names the key.
@@ -74,18 +91,29 @@ User-visible changes to asyncnacos are recorded here.
   server answers with an error, no longer leaves the lock granted to nobody
   until its TTL runs out, or its place in the queue taken: the client has the
   server release both in the background, and after no answer asks again as a
-  new owner, where it stopped waiting for another connection before.
+  new owner, where it stopped waiting for another connection before. It asks
+  again only once the server did both or keeps neither anyway, so a
+  connection that answers no lock request is not sent more and more of them.
 - A background release, or leaving of the queue, is retried after an error of
   the server as well, until the lock would have expired counted from the last
-  renewal sent; only a refused permission ends it, logged once. None holds
-  back the release of another lock.
+  renewal sent, or for 3 minutes of errors, and given up with one warning.
+  None holds back the release of another lock.
+- `timeout` ends `lock` and `acquire` on time when a request for the lock is
+  still without an answer, instead of up to one request timeout later, and
+  the timeout of `try_lock` and `try_acquire` counts from the call, a wait for
+  a connection included.
+- An acquisition that ends because a server did not answer says so, instead
+  of "No server was ready", and one that the closing client ends says that.
+- A renewal that got no answer before the TTL ran out is no longer logged as
+  a recovery just before the loss of its lock.
 - A lease whose renewals got no answer until its TTL ran out is released in the
   background, since one of them may have reached the server.
 - `Lease.held` turns false once the TTL has passed since the last successful
   renewal, also while the event loop cannot run, and `Lease.release` then
   raises `LockLostError`; any thread may read `held`.
 - `Lease.release` raises `LockLostError` each time it is called on a lost
-  lease, not only the first time.
+  lease, not only the first time, also when it was its release that the
+  server refused because the client no longer held the lock.
 - A `lock` or `try_lock` block that is cancelled from outside while its body
   is shielded stays renewed until the body ends, and loses its lease when the
   lock is lost, instead of staying `held` after the server freed the lock.

@@ -16,7 +16,13 @@ from asyncnacos.config import ConfigClient, ConfigDraft, ConfigFilter, ConfigIte
 from asyncnacos.config.client import Configs
 from asyncnacos.config.listen import failover_item, local_key
 from asyncnacos.core.local import LocalData
-from asyncnacos.exceptions import AuthError, ConflictError, ServerError, UnavailableError
+from asyncnacos.exceptions import (
+    AuthError,
+    ConflictError,
+    ServerError,
+    UnansweredError,
+    UnavailableError,
+)
 from asyncnacos.protocol import Resource, Response
 from asyncnacos.protocol.messages.config import (
     ConfigBatchListenRequest,
@@ -267,8 +273,8 @@ async def test_a_publish_whose_connection_is_lost_after_the_server_wrote_it_is_s
         assert (failure, written) == (None, ["new", "new"])
     else:
         # Neither ConflictError, for a write that succeeded, nor a second write.
-        assert failure is not None
-        assert "may have handled the request" in failure.message
+        assert isinstance(failure, UnansweredError)
+        assert "may have handled it" in failure.message
         assert written == ["new"]
 
 

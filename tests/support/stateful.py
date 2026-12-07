@@ -9,7 +9,7 @@ import anyio
 from hypothesis import settings
 from hypothesis.stateful import RuleBasedStateMachine
 
-__all__ = ["STATEFUL", "AsyncMachine", "VirtualLoop"]
+__all__ = ["STATEFUL", "AsyncMachine", "Refusals", "VirtualLoop"]
 
 STATEFUL = settings(max_examples=max(400, 4 * settings().max_examples), stateful_step_count=40)
 """The settings of a machine, whose examples are sequences of rules: it takes more of them to search than values.
@@ -22,6 +22,38 @@ Ts = TypeVarTuple("Ts")
 
 # More turns of the loop than the tasks of one rule ever need; a task that spins would take them all.
 _TURNS = 2_000
+
+
+class Refusals:
+    """The releases that a server refuses, by key, of which a Reconciler gives up those refused for long enough.
+
+    A machine notes each refusal of a release and each answer that took effect; `given_up` then holds the keys
+    that the session may keep for good although the client wants nothing of them: the server refused to release
+    them from the first refusal until the time that the Reconciler retries a refusal for, less its last delay.
+
+    Attributes:
+        given_up: The keys whose release the client may have given up.
+    """
+
+    def __init__(self, patience: float) -> None:
+        self.given_up: set[Any] = set()
+        self._patience = patience
+        self._since: dict[Any, float] = {}
+
+    def refused(self, key: object, now: float) -> None:
+        """Note that the server refused, at `now`, to release `key`."""
+        if now >= self._since.setdefault(key, now) + self._patience:
+            self.given_up.add(key)
+
+    def answered(self, key: object) -> None:
+        """Note that a request for `key` took effect, which ends its refusals."""
+        self._since.pop(key, None)
+        self.given_up.discard(key)
+
+    def clear(self) -> None:
+        """Forget every refusal, as a new session holds nothing."""
+        self._since.clear()
+        self.given_up.clear()
 
 
 class _Jumps:
