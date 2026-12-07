@@ -113,6 +113,6 @@ async def test_a_round_that_fails_is_logged_once_and_the_next_round_reads_again(
             task_group.cancel_scope.cancel()
 
     assert [(record.levelname, record.getMessage()) for record in caplog.records] == [
-        ("ERROR", "Could not read the data; retrying in 0.0 s"),
+        ("WARNING", "Could not read the data; retrying in 0.0 s: the disk is busy"),
         ("INFO", "Recovered from the failures to read the data"),
     ]

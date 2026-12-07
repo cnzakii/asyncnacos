@@ -60,11 +60,6 @@ def test_a_port_out_of_range_is_refused(text: str, port: int) -> None:
         Address.parse(f"{text.replace(':', '')}:{port}")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="Address.parse takes any text before the port as the host: `a b` and `a\\x00` are accepted, and urlsplit "
-    "drops a tab or a newline from `a\\tb`, so the host is not the one that was given",
-)
 @given(text=st.text())
 @example(text="a b")
 def test_an_accepted_host_holds_no_whitespace_or_control_character(text: str) -> None:

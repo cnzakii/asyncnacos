@@ -65,16 +65,13 @@ _RANGES = {
     "maximum": lambda value: value >= 0.1,
     "jitter": lambda value: 0 <= value < 1,
 }
-_NAN_MULTIPLIER = pytest.mark.xfail(
-    strict=True, reason="Backoff accepts multiplier=nan, because `nan < 1` is false, and then every delay is nan"
-)
 
 
 @pytest.mark.parametrize(
     "field",
     [
         "initial",
-        pytest.param("multiplier", marks=_NAN_MULTIPLIER),
+        "multiplier",
         "maximum",
         "jitter",
     ],

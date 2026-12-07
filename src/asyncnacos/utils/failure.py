@@ -28,8 +28,8 @@ _failing: ContextVar[_Failing | None] = ContextVar("_failing", default=None)
 def report_failure(error: Exception, action: str, delay: float | None = None) -> None:
     """Log a failure of background work, which is retried after `delay` seconds unless `delay` is None.
 
-    A NacosError, such as an unreachable server, is a warning; any other exception is a bug and is logged as an
-    error with its traceback. Only the first failure of an action in a task is logged so; its repeats are logged
+    A NacosError, such as an unreachable server, or an OSError, such as a full disk, is a warning; any other
+    exception is a bug and is logged as an error with its traceback. Only the first failure of an action in a task is logged so; its repeats are logged
     at debug level until the task calls `report_recovery`, so that an outage does not flood the log. Background
     work, such as a client's, a transport's or a login's, catches every Exception and reports it here, then
     retries, or goes on without what failed, so that no failure reaches the caller.
@@ -44,8 +44,9 @@ def report_failure(error: Exception, action: str, delay: float | None = None) ->
     repeated = action in failing.actions
     failing.actions[action] = None
     retry = "" if delay is None else f"; retrying in {delay:.1f} s"
-    if isinstance(error, NacosError):
-        _logger.log(logging.DEBUG if repeated else logging.WARNING, "Could not %s%s: %s", action, retry, error.message)
+    if isinstance(error, NacosError | OSError):
+        message = error.message if isinstance(error, NacosError) else str(error)
+        _logger.log(logging.DEBUG if repeated else logging.WARNING, "Could not %s%s: %s", action, retry, message)
     else:
         _logger.log(logging.DEBUG if repeated else logging.ERROR, "Could not %s%s", action, retry, exc_info=error)
 

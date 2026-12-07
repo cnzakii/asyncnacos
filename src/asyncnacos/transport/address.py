@@ -25,6 +25,9 @@ class Address(msgspec.Struct, frozen=True, order=True):
             ValueError: The text is not an address.
         """
         text = text.strip()
+        # urlsplit drops tabs and newlines and keeps other whitespace in the host, so neither reaches it.
+        if any(char.isspace() or not char.isprintable() for char in text):
+            raise ValueError(f"Not a server address: {text!r}")
         with contextlib.suppress(ValueError):
             # A bare IP literal, which is the only way to give an IPv6 address without brackets.
             return cls(str(ipaddress.ip_address(text)), default_port)

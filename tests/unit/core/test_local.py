@@ -216,7 +216,7 @@ async def test_a_file_that_could_not_be_written_once_is_written_when_its_value_i
             local.remember(_KEY, "1")
 
     assert await storage.load_snapshot(_KEY) == b'"1"'
-    assert [record.levelname for record in caplog.records] == ["ERROR"]
+    assert [record.levelname for record in caplog.records] == ["WARNING"]
 
 
 async def _saved(caplog: pytest.LogCaptureFixture, message: str) -> None:
