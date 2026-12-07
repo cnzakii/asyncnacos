@@ -113,15 +113,12 @@ class FakeConnection:
 
     async def serve(self) -> None:
         """Read the stream until the client ends it or the fake drops it."""
-        try:
-            async with anyio.create_task_group() as task_group:
-                task_group.start_soon(self._read, task_group.cancel_scope)
-                await self._dropped.wait()
-                task_group.cancel_scope.cancel()
-            if self._error:
-                await self._context.abort(grpc.StatusCode.UNAVAILABLE, "dropped")
-        finally:
-            self.closed.set()
+        async with anyio.create_task_group() as task_group:
+            task_group.start_soon(self._read, task_group.cancel_scope)
+            await self._dropped.wait()
+            task_group.cancel_scope.cancel()
+        if self._error:
+            await self._context.abort(grpc.StatusCode.UNAVAILABLE, "dropped")
 
     async def _read(self, scope: anyio.CancelScope) -> None:
         while (data := await self._context.read()) is not grpc.aio.EOF:
@@ -292,16 +289,17 @@ class FakeNacos:
         connection = FakeConnection(connection_id, setup, context, self._record)
         self._live[connection_id] = connection
         self._connections.publish((*self._connections.value, connection))
-        if self.negotiation and self.acknowledge and setup.ability_table is not None:
-            await connection.send(SetupAckRequest(ability_table=self.abilities))
         try:
+            if self.negotiation and self.acknowledge and setup.ability_table is not None:
+                await connection.send(SetupAckRequest(ability_table=self.abilities))
             await connection.serve()
         finally:
+            connection.closed.set()
             del self._live[connection_id]
 
 
 def client_args(nacos: FakeNacos, *, namespace: str = "") -> ClientArgs:
-    """Return the arguments of a client of `nacos`, which every client constructor takes."""
+    """Return the arguments of a configuration or naming client of `nacos`."""
     return {"servers": [str(nacos.address)], "namespace": namespace, "grpc_port_offset": PORT_OFFSET, "timeout": 2.0}
 
 

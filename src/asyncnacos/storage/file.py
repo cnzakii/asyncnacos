@@ -185,20 +185,21 @@ class FileStorage:
         return bytes(envelope.data)
 
     async def save_snapshot(self, key: StorageKey, data: bytes) -> None:
-        """Replace the snapshot of `key` atomically, logging a failed write as a warning.
+        """Replace the snapshot of `key` atomically.
 
         Args:
             key: What the data belongs to.
             data: A JSON document, which the file holds as is; other data is not saved, with a warning.
 
         Raises:
+            OSError: The file could not be written; the previous snapshot stays.
             ValueError: A field of `key` is not valid Unicode text, such as a lone surrogate.
         """
         path = _snapshot_path(self._snapshots, key)
         raw = msgspec.json.encode(_Envelope(key=_canonical(key), data=msgspec.Raw(data)))
         try:
             await anyio.to_thread.run_sync(_write_snapshot, path, raw)
-        except (OSError, msgspec.DecodeError) as error:
+        except msgspec.DecodeError as error:
             _logger.warning("Could not save the snapshot %s; keeping the previous one: %s", path, error)
 
     async def load_failover(self, key: StorageKey) -> bytes | None:

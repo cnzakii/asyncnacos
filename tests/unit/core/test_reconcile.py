@@ -114,6 +114,51 @@ async def test_a_key_that_keeps_failing_never_holds_back_the_others_and_its_fail
     )
 
 
+async def test_a_key_marked_while_another_waits_for_its_retry_is_synced_at_once() -> None:
+    sync = _Sync({"b": [ServerError("refused", code=403)]})
+    wanted = {"a": 1, "b": 2}
+    reconciler = Reconciler(sync, wanted, action="sync", backoff=Backoff(initial=60, maximum=60))
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as task_group:
+            task_group.start_soon(reconciler.serve, FakeSession("s1", {}))
+            await sync.ran(2)
+            await wait_all_tasks_blocked()
+            wanted["c"] = 3
+            reconciler.mark("c")
+            await sync.ran(3)
+            task_group.cancel_scope.cancel()
+
+    assert sync.calls[2:] == [("s1", "c", 3)]
+
+
+async def test_the_keys_that_unavailable_left_are_retried_together_and_the_recovery_is_reported_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    sync = _Sync()
+    rounds: list[list[str]] = []
+
+    async def check(session: Session, values: Mapping[str, int | None]) -> Iterable[str]:
+        rounds.append(sorted(values))
+        return list(values)
+
+    async def down_twice(session: Session, key: str, value: int | None) -> None:
+        await sync(session, key, value)
+        if len(sync.calls) <= 2:
+            raise UnavailableError("down")
+
+    reconciler = Reconciler(down_twice, {"a": 1, "b": 2, "c": 3}, action="sync", backoff=FAST, check=check)
+
+    with caplog.at_level(logging.INFO, logger="asyncnacos.utils.failure"):
+        await _serving(reconciler, FakeSession("s1", {}), sync, 5)
+
+    assert (rounds, sorted(key for _, key, _ in sync.calls[2:])) == ([["a", "b", "c"]] * 3, ["a", "b", "c"])
+    assert [(record.levelname, record.getMessage().split(";")[0]) for record in caplog.records] == [
+        ("WARNING", "Could not sync"),
+        ("INFO", "Recovered from the failures to sync"),
+    ]
+
+
 async def test_unavailable_ends_the_round_and_leaves_every_key_not_yet_synced_to_the_retry(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

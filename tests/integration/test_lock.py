@@ -24,8 +24,8 @@ def key(nacos_server: NacosServer) -> str:
     return f"asyncnacos-{uuid.uuid4().hex[:12]}"
 
 
-def _client(server: NacosServer, credentials: PasswordAuth | None, namespace: str = "", **options: Any) -> LockClient:
-    return LockClient(servers=[str(server.address)], auth=credentials, timeout=10, namespace=namespace, **options)
+def _client(server: NacosServer, credentials: PasswordAuth | None, **options: Any) -> LockClient:
+    return LockClient(servers=[str(server.address)], auth=credentials, timeout=10, **options)
 
 
 def _through(proxy: TcpProxy, server: NacosServer, credentials: PasswordAuth | None) -> LockClient:
@@ -114,19 +114,72 @@ async def test_a_cancelled_holder_frees_the_lock_without_waiting_for_its_ttl(
                     await anyio.sleep(0.1)
 
 
-async def test_the_server_names_locks_across_namespaces(
+async def test_an_acquired_lease_refuses_other_owners_until_it_is_released(
     nacos_server: NacosServer, credentials: PasswordAuth | None, key: str
 ) -> None:
     with anyio.fail_after(20):
-        async with (
-            _client(nacos_server, credentials, "asyncnacos-a") as first,
-            _client(nacos_server, credentials, "asyncnacos-b") as second,
-            first.lock(key),
-            second.try_lock(key) as refused,
-        ):
-            pass
+        async with _client(nacos_server, credentials) as first, _client(nacos_server, credentials) as second:
+            lease = await first.acquire(key, ttl=30)
+            held = lease.held
+            refused = await second.try_acquire(key)
+            await lease.release()
+            granted = await second.try_acquire(key)
+            assert granted is not None
+            granted_held = granted.held
+            await granted.release()
 
-    assert refused is None
+    assert (lease.key, held, refused, lease.held, granted_held, granted.held) == (key, True, None, False, True, False)
+
+
+async def test_an_acquired_lease_is_renewed_past_its_ttl_and_a_waiting_acquire_gets_the_lock_at_its_release(
+    nacos_server: NacosServer, credentials: PasswordAuth | None, key: str
+) -> None:
+    acquired = anyio.Event()
+
+    async def wait(client: LockClient) -> None:
+        lease = await client.acquire(key, timeout=15)
+        acquired.set()
+        await lease.release()
+
+    with anyio.fail_after(30):
+        async with (
+            _client(nacos_server, credentials) as first,
+            _client(nacos_server, credentials) as second,
+            anyio.create_task_group() as task_group,
+        ):
+            lease = await first.acquire(key, ttl=2)
+            task_group.start_soon(wait, second)
+            await anyio.sleep(4)
+            renewed = (lease.held, acquired.is_set())
+            await lease.release()
+            # The waiter asks again only every 5 seconds, so a grant within 3 comes from the notification.
+            with anyio.fail_after(3):
+                await acquired.wait()
+
+    assert renewed == (True, False)
+
+
+async def test_closing_the_connection_of_the_holder_loses_an_acquired_lease_and_frees_the_lock(
+    nacos_server: NacosServer, credentials: PasswordAuth | None, key: str
+) -> None:
+    with anyio.fail_after(30):
+        async with (
+            TcpProxy(nacos_server.address.host, nacos_server.address.port + 1000) as proxy,
+            _through(proxy, nacos_server, credentials) as holder,
+            _client(nacos_server, credentials) as other,
+        ):
+            lease = await holder.acquire(key, ttl=60)
+            proxy.cut()
+            # Far below the TTL, so only the closed connection loses the lease and frees the lock.
+            with anyio.fail_after(2):
+                while lease.held:
+                    await anyio.sleep(0.05)
+            with pytest.raises(LockLostError, match="the connection that held it closed"):
+                await lease.release()
+            taken = await other.acquire(key, ttl=60, timeout=5)
+            await taken.release()
+
+    assert (lease.held, taken.key) == (False, key)
 
 
 async def test_locks_raise_unsupported_on_nacos_2(nacos_server: NacosServer, credentials: PasswordAuth | None) -> None:

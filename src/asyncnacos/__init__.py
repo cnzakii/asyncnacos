@@ -2,13 +2,14 @@
 
 The service clients live in their packages: `asyncnacos.config.ConfigClient` for configurations,
 `asyncnacos.naming.NamingClient` for service discovery and `asyncnacos.lock.LockClient` for distributed locks. This
-package exports the names they share: `ClientArgs`, the arguments every client takes, server sources,
-authentication, the HTTP transport, local storage, TLS, the backoff policy and the exceptions. `asyncnacos.sync`
-holds the blocking clients: `SyncConfigClient`, `SyncNamingClient` and `SyncLockClient`.
+package exports the names they share: `ConnectionArgs`, the arguments every client takes, `ClientArgs`, which adds
+the namespace and the storage of the first two, server sources, authentication, the HTTP transport, local storage,
+TLS, the backoff policy and the exceptions. `asyncnacos.sync` holds the blocking clients: `SyncConfigClient`,
+`SyncNamingClient` and `SyncLockClient`.
 """
 
 from .auth import AccessKeyAuth, AuthProvider, PasswordAuth
-from .core.args import ClientArgs
+from .core.args import ClientArgs, ConnectionArgs
 from .exceptions import (
     AuthError,
     ConflictError,
@@ -40,6 +41,7 @@ __all__ = [
     "Backoff",
     "ClientArgs",
     "ConflictError",
+    "ConnectionArgs",
     "FileStorage",
     "HttpResponse",
     "HttpTransport",

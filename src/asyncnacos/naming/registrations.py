@@ -1,7 +1,7 @@
 """Registrations, the ephemeral instances that the open `register` blocks keep on the server."""
 
 import logging
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Iterable, Sequence
 from contextlib import asynccontextmanager
 from typing import Any, NoReturn
 
@@ -61,7 +61,9 @@ class Registrations:
         self._rpc = rpc
         self._namespace = namespace
         self._timeout = timeout
-        self._blocks: dict[ServiceKey, list[tuple[Instance, ...]]] = {}
+        # The instances of each open block, in the order the blocks opened, under a handle of its own: two blocks
+        # may register equal instances.
+        self._blocks: dict[ServiceKey, dict[object, tuple[Instance, ...]]] = {}
         self._wanted: dict[ServiceKey, tuple[Instance, ...]] = {}
         # An instance the server may hold of each service; a deregistration has to name one.
         self._named: dict[ServiceKey, Instance] = {}
@@ -70,32 +72,35 @@ class Registrations:
     @asynccontextmanager
     async def register(self, key: ServiceKey, instances: tuple[Instance, ...]) -> AsyncGenerator[None]:
         """Keep `instances` registered while the block runs; see `NamingClient.register`."""
-        self._add(key, instances)
+        block = self._add(key, instances)
         try:
             async with self._reconciler.locked(key):
                 await self._send(key)
             yield
         except BaseException:
-            self._remove(key, instances)
+            self._remove(key, block)
             self._reconciler.mark(key)
             raise
-        self._remove(key, instances)
+        self._remove(key, block)
         await self._update(key)
 
     async def serve(self, session: Session) -> NoReturn:
         """Register the instances of every service on `session`, then each change, until cancelled."""
         return await self._reconciler.serve(session)
 
-    def _add(self, key: ServiceKey, instances: tuple[Instance, ...]) -> None:
-        self._blocks.setdefault(key, []).append(instances)
+    def _add(self, key: ServiceKey, instances: tuple[Instance, ...]) -> object:
+        """Count a block that registers `instances` in, and return the handle that counts it out."""
+        block = object()
+        self._blocks.setdefault(key, {})[block] = instances
         self._named[key] = instances[0]
-        self._wanted[key] = _union(self._blocks[key])
+        self._wanted[key] = _union(self._blocks[key].values())
+        return block
 
-    def _remove(self, key: ServiceKey, instances: tuple[Instance, ...]) -> None:
+    def _remove(self, key: ServiceKey, block: object) -> None:
         blocks = self._blocks[key]
-        blocks.remove(instances)
+        del blocks[block]
         if blocks:
-            self._wanted[key] = _union(blocks)
+            self._wanted[key] = _union(blocks.values())
         else:
             del self._blocks[key]
             del self._wanted[key]
@@ -156,6 +161,6 @@ class Registrations:
         )
 
 
-def _union(blocks: Sequence[tuple[Instance, ...]]) -> tuple[Instance, ...]:
+def _union(blocks: Iterable[tuple[Instance, ...]]) -> tuple[Instance, ...]:
     union = {(instance.ip, instance.port, instance.cluster): instance for block in blocks for instance in block}
     return tuple(union.values())

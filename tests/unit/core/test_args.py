@@ -60,3 +60,25 @@ def test_a_server_source_is_kept_as_given() -> None:
 def test_an_invalid_argument_raises_value_error_naming_it(arguments: dict[str, Any], match: str) -> None:
     with pytest.raises(ValueError, match=match):
         Settings.from_args(**arguments)
+
+
+def test_the_arguments_of_a_connection_alone_are_validated_as_the_others() -> None:
+    settings = Settings.from_connection_args(servers=["h"], timeout=5.0)
+
+    assert settings == Settings(servers=settings.servers, timeout=5.0)
+
+
+@pytest.mark.parametrize(
+    ("arguments", "match"),
+    [
+        pytest.param({"namespace": "dev"}, "unknown field `namespace`", id="namespace"),
+        pytest.param({"storage": None}, "unknown field `storage`", id="storage"),
+        pytest.param({"timout": 1}, "unknown field `timout`", id="unknown"),
+        pytest.param({"timeout": 0}, r"\$\.timeout", id="timeout"),
+    ],
+)
+def test_the_arguments_of_a_connection_alone_take_no_namespace_and_no_storage(
+    arguments: dict[str, Any], match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        Settings.from_connection_args(servers=["h"], **arguments)

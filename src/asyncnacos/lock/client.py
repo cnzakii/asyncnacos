@@ -1,5 +1,6 @@
 """LockClient, the client of the Nacos lock service, and Locks, the locks it acquires."""
 
+import math
 import uuid
 from collections.abc import AsyncGenerator
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, aclosing, asynccontextmanager
@@ -7,9 +8,11 @@ from types import TracebackType
 from typing import Annotated, Any, Self
 
 import anyio
+import anyio.lowlevel
 import msgspec
+from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
-from asyncnacos.core.args import ClientArgs, Settings, Unpack
+from asyncnacos.core.args import ConnectionArgs, Settings, Unpack
 from asyncnacos.core.remote import is_healthy, open_remote
 from asyncnacos.core.sessions import each_session
 from asyncnacos.exceptions import UnavailableError, UnsupportedError
@@ -49,7 +52,11 @@ class _Wanted(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class _Waiter:
-    """A waiting acquisition: whether the server said that it may now succeed, and the session it is queued on."""
+    """A waiting acquisition: whether the server said that it may now succeed, and the session it may be queued on.
+
+    It may be queued from when a request to join the queue is sent, whatever becomes of the answer, until an
+    answer says that it is not; the end of the session drops it from the queue as well.
+    """
 
     def __init__(self) -> None:
         self.woken = anyio.Event()
@@ -64,9 +71,13 @@ class Locks:
     own, so a lock is not reentrant. A waiting acquisition joins the queue of the server, which notifies the head
     of the queue when the lock is free; the waiter also asks again after each poll, which keeps its place in the
     queue, in case a notification is lost, and joins the queue again on the next session when its session ends,
-    also while its request is on the way. Leaving `Locks` ends every lease and makes every waiting acquisition
-    raise UnavailableError at once; the server frees the rest when the connection closes.
+    also while its request is on the way. A lease that `acquire` or `try_acquire` returns is renewed by a task
+    of `Locks` until it is released or lost. Leaving `Locks` ends every lease and makes every waiting
+    acquisition raise UnavailableError at once; the server frees the rest when the connection closes.
     """
+
+    # The leases that no block holds, each with whether to renew it, on their way to the task that keeps them.
+    _kept: MemoryObjectSendStream[tuple[Lease, bool]]
 
     def __init__(
         self, rpc: Rpc, *, timeout: float, backoff: Backoff, renew_every: float = 10.0, poll: float = 5.0
@@ -75,7 +86,7 @@ class Locks:
 
         Args:
             rpc: The transport.
-            timeout: Seconds that an acquisition waits for a session.
+            timeout: Seconds that an acquisition waits for a session, and that one without a wait takes at most.
             backoff: The delays between failed renewals and between failed background releases.
             renew_every: The longest time between two renewals of a held lock, in seconds.
             poll: Seconds that a waiter waits for a notification before it asks again.
@@ -92,6 +103,9 @@ class Locks:
 
     async def __aenter__(self) -> Self:
         await self._stack.enter_async_context(background(each_session, self._rpc, self._follow))
+        self._kept, leases = anyio.create_memory_object_stream[tuple[Lease, bool]](math.inf)
+        self._stack.enter_context(self._kept)
+        await self._stack.enter_async_context(background(self._keep_leases, leases))
         return self
 
     async def __aexit__(
@@ -111,18 +125,13 @@ class Locks:
         self, key: str, ttl: float, *, renew: bool = True, timeout: float | None = None
     ) -> AsyncGenerator[Lease]:
         """Hold a lock while the block runs, waiting until it is free or `timeout` passes; see `LockClient.lock`."""
-        # The limit covers the acquisition, a wait for a session included, never the block. Reaching it leaves the
-        # queue in the background, as any cancellation does.
-        with anyio.fail_after(timeout):
-            await self._check()
-            lease = await self._wait(_instance(key, ttl))
+        lease = await self._wait(_instance(key, ttl), timeout)
         async with hold(lease, renew_every=self._renew_every, backoff=self._backoff, renew=renew):
             yield lease
 
     @asynccontextmanager
     async def try_lock(self, key: str, ttl: float, *, renew: bool = True) -> AsyncGenerator[Lease | None]:
         """Hold a lock while the block runs if it is free now; see `LockClient.try_lock`."""
-        await self._check()
         lease = await self._try(_instance(key, ttl))
         if lease is None:
             yield None
@@ -130,6 +139,15 @@ class Locks:
 
         async with hold(lease, renew_every=self._renew_every, backoff=self._backoff, renew=renew):
             yield lease
+
+    async def acquire(self, key: str, ttl: float, *, renew: bool = True, timeout: float | None = None) -> Lease:
+        """Return a lease of a lock, waiting until it is free or `timeout` passes; see `LockClient.acquire`."""
+        return await self._keep(await self._wait(_instance(key, ttl), timeout), renew)
+
+    async def try_acquire(self, key: str, ttl: float, *, renew: bool = True) -> Lease | None:
+        """Return a lease of a lock if it is free now; see `LockClient.try_acquire`."""
+        lease = await self._try(_instance(key, ttl))
+        return None if lease is None else await self._keep(lease, renew)
 
     def notified(self, owner: str) -> None:
         """Wake the waiting acquisition of `owner`, which the server says may now succeed."""
@@ -152,8 +170,31 @@ class Locks:
         if not (await self._rpc.abilities()).get(LOCK, False):
             raise UnsupportedError(UNSUPPORTED)
 
-    async def _session(self, key: str | None, excluding: Holdings | None = None) -> Holdings:
-        with anyio.move_on_after(self._timeout):
+    async def _keep(self, lease: Lease, renew: bool) -> Lease:
+        """Have `lease` kept in the background until it is released or lost, and return it."""
+        try:
+            # The answer may have granted the lock to a caller cancelled meanwhile, who never gets the lease.
+            await anyio.lowlevel.checkpoint_if_cancelled()
+        except BaseException:
+            lease._abandon("its acquisition was cancelled")
+            raise
+        self._kept.send_nowait((lease, renew))
+        return lease
+
+    async def _keep_leases(self, leases: MemoryObjectReceiveStream[tuple[Lease, bool]]) -> None:
+        """Keep the leases that no block holds, each in a task of its own, until cancelled."""
+        async with anyio.create_task_group() as task_group:
+            with leases:
+                async for lease, renew in leases:
+                    task_group.start_soon(lease._keep, self._renew_every, self._backoff, renew)
+
+    async def _session(
+        self, key: str | None, excluding: Holdings | None = None, deadline: float | None = None
+    ) -> Holdings:
+        """Return the holdings of a session other than `excluding`, waiting until `deadline`, else for the timeout."""
+        with anyio.move_on_at(anyio.current_time() + self._timeout if deadline is None else deadline):
+            # A session that is there is found without a checkpoint, which alone notices a deadline that passed.
+            await anyio.lowlevel.checkpoint_if_cancelled()
             async with aclosing(aiter(self._holdings)) as values:
                 async for holdings in values:
                     if holdings is not None and holdings is not excluding:
@@ -173,21 +214,27 @@ class Locks:
         return outcome(response) if self._holdings.value is holdings else None
 
     async def _try(self, instance: LockInstance) -> Lease | None:
+        await self._check()
+        # One limit for the whole acquisition, however many sessions end before they answer it.
+        deadline = anyio.current_time() + self._timeout
         holdings: Holdings | None = None
         while True:
-            holdings = await self._session(instance.key, holdings)
+            holdings = await self._session(instance.key, holdings, deadline)
             sent = anyio.current_time()
             result = await self._ask(instance, holdings)
             if result is not None:
                 return self._lease(instance, holdings, sent) if result.success else None
 
-    async def _wait(self, instance: LockInstance) -> Lease:
+    async def _wait(self, instance: LockInstance, timeout: float | None) -> Lease:
         owner = instance.owner or ""
         waiter = self._waiters[owner] = _Waiter()
         wait = anyio.CancelScope()
         self._waits.add(wait)
         try:
-            with wait:
+            # The limit covers the acquisition, a wait for a session included, never what follows it. Reaching it
+            # leaves the queue in the background, as any cancellation does.
+            with wait, anyio.fail_after(timeout):
+                await self._check()
                 return await self._queue(instance, waiter)
         finally:
             self._waits.discard(wait)
@@ -209,17 +256,24 @@ class Locks:
             current = await self._session(instance.key, failed)
             # Only the queue of the session that this waiter joined takes a retry; a new session has no queue yet.
             head, holdings = head and current is holdings, current
-            waiter.queued = None
+            waiter.queued = holdings
             sent = anyio.current_time()
             # A plain acquisition joins the queue, or renews the wait time of this waiter and keeps its place; only a
             # retry takes a free lock for the head of the queue, and it renews nothing.
-            result = await self._ask(retry if head else queued, holdings)
+            try:
+                result = await self._ask(retry if head else queued, holdings)
+            except UnsupportedError:
+                # A server without the queue of Nacos 3.3 queued nothing.
+                waiter.queued = None
+                raise
             if result is None:
                 failed = holdings
                 continue
             if result.success:
+                waiter.queued = None
                 return self._lease(instance, holdings, sent)
-            waiter.queued = holdings if result.wait_position >= 0 else None
+            if result.wait_position < 0:
+                waiter.queued = None
             # The head of the queue retries at once, and a refused retry means that the server dropped this waiter,
             # which joins the queue again at once.
             if head != (result.wait_position == 0):
@@ -241,25 +295,31 @@ class _Open(msgspec.Struct, frozen=True):
 class LockClient:
     """A client of the Nacos lock service, open while its `async with` block runs.
 
-    Locks need Nacos 3.3 or later. The server names locks by their key alone, across namespaces, and frees the
-    locks of a connection when it closes: a lease lasts only as long as the connection that acquired it, see
-    `Lease`, while a waiting acquisition joins the queue again on the next connection. Leaving the client loses
-    every lease, which cancels the blocks still holding one, and makes every acquisition still waiting raise
-    UnavailableError at once, as a request that the closing connection leaves unanswered does; closing the
-    connection then frees their locks on the server. A failure of background work is logged and retried, never
-    raised into the block. Calling a method outside the block raises RuntimeError.
+    Locks need Nacos 3.3 or later. The server names locks by their key alone, across namespaces, and the client
+    keeps no local copy of them, so it takes no `namespace` and no `storage`. The server frees the locks of a
+    connection when it closes: a lease lasts only as long as the connection that acquired it, see `Lease`, while
+    a waiting acquisition joins the queue again on the next connection.
+
+    `lock` and `try_lock` hold a lock for a block, which they cancel when the lock is lost; `acquire` and
+    `try_acquire` return a lease that the client renews in the background until `Lease.release`, for a lock
+    whose holding does not fit one block. Leaving the client loses every lease, which cancels the blocks still
+    holding one, and makes every acquisition still waiting raise UnavailableError at once, as a request that the
+    closing connection leaves unanswered does; closing the connection then frees their locks on the server. A
+    failure of background work is logged and retried, never raised into the block. Calling a method outside the
+    block raises RuntimeError.
     """
 
-    def __init__(self, **kwargs: Unpack[ClientArgs]) -> None:
+    def __init__(self, **kwargs: Unpack[ConnectionArgs]) -> None:
         """Validate the arguments; nothing connects until the client is entered.
 
         Args:
-            **kwargs: The arguments every client takes; see `ClientArgs`.
+            **kwargs: The arguments every client takes; see `ConnectionArgs`.
 
         Raises:
-            ValueError: An argument is missing, unknown, of the wrong type or out of range.
+            ValueError: An argument is missing, unknown, of the wrong type or out of range; `namespace` and
+                `storage`, which the other clients take, are unknown here.
         """
-        self._settings = Settings.from_args(**kwargs)
+        self._settings = Settings.from_connection_args(**kwargs)
         self._entry = SingleEntry("LockClient")
         self._open: _Open | None = None
         self._stack = AsyncExitStack()
@@ -360,12 +420,70 @@ class LockClient:
         wanted = msgspec.convert({"key": key, "ttl": ttl, "renew": renew}, _Wanted)
         return self._opened.locks.try_lock(wanted.key, wanted.ttl, renew=wanted.renew)
 
+    async def acquire(self, key: str, *, ttl: float = 30.0, renew: bool = True, timeout: float | None = None) -> Lease:
+        """Return a lease of a lock, waiting while another owner holds it, for at most `timeout`.
+
+        It waits as `lock` does, and suits a lock whose holding does not fit one `async with` block. The client
+        renews the lease in the background, unless `renew` is false, until `Lease.release` releases it, it is
+        lost, or the client closes, which loses it. No block holds the lease, so losing it cancels nothing: the
+        loss is logged, `Lease.held` turns false and `Lease.release` raises LockLostError. Check `held` before
+        each side effect that needs the lock, and release the lease in a `finally`; the limits of a lock with a
+        TTL are those that `Lease` states. Needs Nacos 3.3 or later; see `lock`.
+
+        Args:
+            key: The name of the lock, not empty.
+            ttl: Seconds that the server keeps the lock after the acquisition and after each renewal; see `lock`.
+            renew: Whether to renew the lease until it is released. When false, the lease is lost once `ttl`
+                passes after the acquisition.
+            timeout: The most seconds to wait for the lock, or None (the default) to wait for as long as it takes.
+
+        Returns:
+            The lease, held until it is released or lost.
+
+        Raises:
+            ValueError: `key`, `ttl`, `renew` or `timeout` is invalid.
+            TimeoutError: The lock was not acquired within `timeout`; the client leaves the queue of the server
+                in the background.
+            UnsupportedError: The server has no locks, or not those of Nacos 3.3.
+            UnavailableError: No server answered within the timeout of the client, or the client closed while
+                the acquisition waited.
+            AuthError: The server refused the permission.
+            ServerError: The server answered with another failure.
+        """
+        wanted = msgspec.convert({"key": key, "ttl": ttl, "renew": renew, "timeout": timeout}, _Wanted)
+        return await self._opened.locks.acquire(wanted.key, wanted.ttl, renew=wanted.renew, timeout=wanted.timeout)
+
+    async def try_acquire(self, key: str, *, ttl: float = 30.0, renew: bool = True) -> Lease | None:
+        """Return a lease of a lock if no other owner holds it now, without waiting, else None.
+
+        It returns None when another owner holds the lock, or when others wait for it in the queue of the
+        server. Otherwise the lease is renewed, lost and released as one that `acquire` returns.
+
+        Args:
+            key: The name of the lock, not empty.
+            ttl: Seconds that the server keeps the lock after the acquisition and after each renewal; see `lock`.
+            renew: Whether to renew the lease until it is released; see `acquire`.
+
+        Returns:
+            The lease, held until it is released or lost, or None when the lock is not free.
+
+        Raises:
+            ValueError: `key`, `ttl` or `renew` is invalid.
+            UnsupportedError: The server has no locks, or not those of Nacos 3.3.
+            UnavailableError: No server answered within the timeout of the client, or the client closed
+                meanwhile.
+            AuthError: The server refused the permission.
+            ServerError: The server answered with another failure.
+        """
+        wanted = msgspec.convert({"key": key, "ttl": ttl, "renew": renew}, _Wanted)
+        return await self._opened.locks.try_acquire(wanted.key, wanted.ttl, renew=wanted.renew)
+
     async def is_healthy(self) -> bool:
         """Return whether a server answers a health check within the timeout."""
         return await is_healthy(self._opened.rpc, "lock")
 
     def __repr__(self) -> str:
-        return f"LockClient(namespace={self._settings.namespace!r})"
+        return f"LockClient(servers={self._settings.servers!r})"
 
     @property
     def _opened(self) -> _Open:

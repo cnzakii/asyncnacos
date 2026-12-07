@@ -6,7 +6,8 @@ async one returns, and each iterator is a plain one. The models come from `async
 `httpx.AsyncClient` made on another loop; leave `http` out to have the client make its own.
 
 Ctrl+C in the main thread while a call or an iteration waits cancels what it waits for, and KeyboardInterrupt is
-raised once the wait ended, as `asyncio.run` does; a second Ctrl+C raises it at once. A SIGINT handler that the
+raised once the wait ended, as `asyncio.run` does; a second Ctrl+C raises it at once. What a `with` statement was
+entering, such as a lock that the server granted meanwhile, is left again first. A SIGINT handler that the
 application installed itself is left in charge.
 """
 

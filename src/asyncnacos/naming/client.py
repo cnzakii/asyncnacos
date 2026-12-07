@@ -365,7 +365,8 @@ class NamingClient:
         matching. A reader that falls behind gets at most one pending event per service, and none for a service
         that came and went meanwhile. Watches of one pattern share one watch on the server, which is watched
         again after each reconnection. It needs a Nacos 3 server; the iteration ends when the client closes, and
-        raises when the client reconnects to a server that cannot keep the watch.
+        raises when the client reconnects to a server that cannot keep the watch, which a watch started
+        afterwards does not inherit.
 
         Args:
             service_pattern: The pattern of the service names.

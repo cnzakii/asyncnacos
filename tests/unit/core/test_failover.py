@@ -41,6 +41,43 @@ def test_the_failover_value_wins_over_the_server_and_a_stand_in_shows_only_until
     assert (with_stand_in, with_server, followed.shown) == ("snapshot", "server", "local")
 
 
+def test_a_value_that_show_failed_on_is_neither_shown_nor_held_and_is_shown_when_taken_again() -> None:
+    failures: list[Exception] = []
+
+    def show(value: str) -> str:
+        if failures:
+            raise failures.pop()
+        return value.upper()
+
+    followed: Followed[str] = Followed("initial", show)
+    followed.take("old")
+    failures.append(RuntimeError("the key store is busy"))
+    with pytest.raises(RuntimeError, match="busy"):
+        followed.take("new")
+    after_failure = (followed.server, followed.values.value)
+    # Whoever follows the key sees that it still differs from the server, reads the value and takes it again.
+    followed.take("new")
+
+    assert (after_failure, followed.server, followed.values.value) == (("old", "OLD"), "new", "NEW")
+
+
+def test_failover_data_that_show_failed_on_is_shown_at_the_next_publish() -> None:
+    failures = [RuntimeError("the key store is busy")]
+
+    def show(value: str) -> str:
+        if failures:
+            raise failures.pop()
+        return value.upper()
+
+    followed: Followed[str] = Followed("initial", show)
+    followed.failover = "local"
+    with pytest.raises(RuntimeError, match="busy"):
+        followed.publish()
+    followed.publish()
+
+    assert followed.values.value == "LOCAL"
+
+
 class _FailingOnce(MemoryStorage):
     def __init__(self) -> None:
         super().__init__()

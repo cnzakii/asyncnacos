@@ -136,13 +136,23 @@ def _pushed_key(request: wire.NotifySubscriberRequest) -> ServiceKey | None:
 
 
 class _Subscribed(Followed[ServiceInfo]):
-    """One followed service, whose value the server and the failover data give, with a snapshot standing in."""
+    """One followed service, whose value the server and the failover data give, with a snapshot standing in.
+
+    Attributes:
+        rebase: Whether the next value of the server is the first of its session, which is taken as it is.
+    """
+
+    rebase = True
 
     def apply(self, info: ServiceInfo) -> ServiceInfo:
-        """Take a value of the server unless it is older than the one held, and return the value held after."""
+        """Take a value of the server unless the session sent a newer one before, and return the value held after.
+
+        Each server stamps its values with its own clock, so the stamps order the values of one session alone.
+        """
         server = self.server
-        if server is not None and info.last_ref_time < server.last_ref_time:
+        if not self.rebase and server is not None and info.last_ref_time < server.last_ref_time:
             return server
+        self.rebase = False
         self.take(info)
         return info
 
@@ -198,7 +208,8 @@ class Subscriptions:
     Subscriptions of one service share one subscription on the server, whatever clusters they select, which the
     first of them makes and the last ends, and which is made again on each new session, one service at a time,
     so that one the server refuses keeps no other from it. Its value comes from the subscription response and
-    the pushes of the server; a value older than the one held is dropped. The failover data of every followed
+    the pushes of the server; a value that the server stamped older than the one held is dropped, except the
+    first value of each session, since two servers may not agree on the time. The failover data of every followed
     service is read again every `failover_interval` seconds and wins over the server while it exists; once it is
     deleted, the subscriptions go back to the server value, or keep the failover value until the server has sent
     one. When the server cannot be reached on subscribing, the snapshot stands in until it can.
@@ -277,6 +288,8 @@ class Subscriptions:
 
     async def serve(self, session: Session) -> NoReturn:
         """Subscribe to the followed services on `session` until cancelled."""
+        for subscribed in self._shared.values():
+            subscribed.rebase = True
         return await self._shared.serve(session)
 
     async def follow_failover(self) -> NoReturn:

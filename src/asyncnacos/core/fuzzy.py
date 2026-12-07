@@ -14,7 +14,7 @@ from asyncnacos.transport.rpc import Rpc, Session
 from asyncnacos.utils.backoff import Backoff
 from asyncnacos.utils.latest import Latest
 
-from .shared import SharedEntries
+from .shared import EntryFailed, SharedEntries
 
 __all__ = ["ChangeKind", "Dialect", "FuzzyWatches", "Matched", "Matches", "pattern_matches", "server_pattern"]
 
@@ -186,14 +186,20 @@ class _Patterns(Generic[K, E]):
             await self._cancel(key)
 
     async def sync(self, session: Session, key: str, value: Matches[Matched[K]] | None) -> None:
-        """Watch the pattern again on `session`, ending it if it cannot, or cancel it when released."""
-        if not session.abilities.get(FUZZY_WATCH, False):
-            if value is not None:
-                value.fail(UnsupportedError(_UNSUPPORTED))
-        elif value is None:
-            await self._cancel(key)
-        else:
+        """Watch the pattern again on `session`, or cancel it when released.
+
+        Raises:
+            EntryFailed: The session cannot keep the watch, whose readers were given the reason.
+        """
+        supported = session.abilities.get(FUZZY_WATCH, False)
+        if value is None:
+            if supported:
+                await self._cancel(key)
+        elif supported:
             await self._rewatch(key, value)
+        else:
+            value.fail(UnsupportedError(_UNSUPPORTED))
+            raise EntryFailed
 
     async def _supported(self) -> bool:
         return (await self._rpc.abilities()).get(FUZZY_WATCH, False)
@@ -206,6 +212,7 @@ class _Patterns(Generic[K, E]):
                 raise
             _logger.warning("The server refused the fuzzy watch of %s again: %s", key, exc.message)
             matches.fail(exc)
+            raise EntryFailed from exc
 
     async def _watch(self, key: str, matches: Matches[Matched[K]]) -> None:
         received = sorted(matched.raw for matched in matches.keys)
@@ -224,7 +231,8 @@ class FuzzyWatches(Generic[K, E]):
     which is watched again on each new session. The server sends the keys that match, then each key that starts
     or stops matching; the keys it sent are sent back when watching again, so that it reports only the
     difference. A session whose server cannot keep the watches ends them with UnsupportedError, and one whose
-    server refuses a watch again for too many patterns or keys ends it with that ServerError.
+    server refuses a watch again for too many patterns or keys ends it with that ServerError; a watch of the
+    pattern that starts afterwards watches afresh, whatever became of the ended ones.
     """
 
     def __init__(

@@ -62,16 +62,31 @@ class Followed(Generic[V]):
         return current[0] if current else None
 
     def take(self, value: V) -> None:
-        """Hold `value` as the value the server sent, and hand the readers what they read now."""
+        """Hold `value` as the value the server sent, and hand the readers what they read now.
+
+        Raises:
+            Exception: Whatever `show` raised; `value` is then not held, so that the key still differs from the
+                server and is read from it again.
+        """
+        held = self._server
         self._server = (value,)
-        self.publish()
+        try:
+            self.publish()
+        except BaseException:
+            self._server = held
+            raise
 
     def publish(self) -> None:
-        """Hand the readers what they read now, when it changed."""
+        """Hand the readers what they read now, when it changed.
+
+        Raises:
+            Exception: Whatever `show` raised; the readers then stay on what they read, and the next call shows
+                the value again.
+        """
         current = self._current()
         if current and current != self._shown:
-            self._shown = current
             self.values.publish(current[0] if self._show is None else self._show(current[0]))
+            self._shown = current
 
     def _current(self) -> tuple[V] | tuple[()]:
         if self.failover is not None:

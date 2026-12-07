@@ -2,6 +2,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import pytest
 from support.fake_nacos import PORT_OFFSET, FakeNacos
@@ -95,7 +96,7 @@ def _lose(locks: _Locks, lease: SyncLease) -> None:
     """Give the lock to another owner and wait until the client has seen it at a renewal."""
     locks.holders["k"] = "other"
     assert locks.lost.wait(5)
-    _until(lambda: repr(lease) == "SyncLease('k', lost)")
+    _until(lambda: not lease.held)
 
 
 def _hold_through_loss(client: SyncLockClient, locks: _Locks, *, then: Callable[[], None]) -> None:
@@ -112,6 +113,61 @@ def test_lock_holds_the_lock_until_it_is_released_in_the_block(nacos: FakeNacos)
         lease.release()
 
     assert (lease.key, list(holders), locks.holders, locks.operations) == ("k", ["k"], {}, [_ACQUIRE, _RELEASE])
+
+
+def test_acquire_holds_the_lock_until_the_lease_is_released(nacos: FakeNacos) -> None:
+    locks = _Locks(nacos)
+
+    with _client(nacos) as client:
+        lease = client.acquire("k", timeout=2.0)
+        held = (lease.held, lease.key, list(locks.holders))
+        lease.release()
+        lease.release()
+
+    assert (held, lease.held, locks.holders, locks.operations) == ((True, "k", ["k"]), False, {}, [_ACQUIRE, _RELEASE])
+
+
+def test_try_acquire_returns_none_while_another_owner_holds_the_lock_and_a_lease_once_it_is_free(
+    nacos: FakeNacos,
+) -> None:
+    locks = _Locks(nacos)
+    locks.holders["k"] = "other"
+
+    with _client(nacos) as client:
+        refused = client.try_acquire("k")
+        del locks.holders["k"]
+        lease = client.try_acquire("k")
+        assert lease is not None
+        held = lease.held
+        lease.release()
+
+    assert (refused, held, locks.operations) == (None, True, [_ACQUIRE, _ACQUIRE, _RELEASE])
+
+
+def test_losing_an_acquired_lease_turns_held_false_and_its_release_raises_lock_lost(nacos: FakeNacos) -> None:
+    locks = _Locks(nacos)
+
+    with _client(nacos) as client:
+        lease = client.acquire("k", ttl=0.3)
+        _lose(locks, lease)
+        with pytest.raises(LockLostError, match="Lock k was lost: the server says"):
+            lease.release()
+
+    assert (repr(lease), _RELEASE in locks.operations) == ("SyncLease('k', released)", False)
+
+
+def test_an_acquire_past_its_timeout_raises_timeout_error(nacos: FakeNacos) -> None:
+    locks = _Locks(nacos)
+    locks.holders["k"] = "other"
+
+    with _client(nacos) as client:
+        with pytest.raises(TimeoutError):
+            client.acquire("k", timeout=0.2)
+        assert locks.cancelled.wait(5)
+        with pytest.raises(ValueError, match=r"\$\.timeout"):
+            client.acquire("k", timeout=0)
+
+    assert locks.holders == {"k": "other"}
 
 
 def test_try_lock_yields_none_while_another_owner_holds_the_lock(nacos: FakeNacos) -> None:
@@ -201,4 +257,11 @@ def test_is_healthy_runs_a_health_check(nacos: FakeNacos) -> None:
 
 
 def test_repr_names_the_async_client() -> None:
-    assert repr(SyncLockClient(servers=["127.0.0.1"], namespace="dev")) == "SyncLockClient(namespace='dev')"
+    assert repr(SyncLockClient(servers=["127.0.0.1"])) == "SyncLockClient(servers=StaticServers(['127.0.0.1:8848']))"
+
+
+def test_the_constructor_takes_no_namespace() -> None:
+    namespace: dict[str, Any] = {"namespace": "dev"}
+
+    with pytest.raises(ValueError, match="unknown field `namespace`"):
+        SyncLockClient(servers=["127.0.0.1"], **namespace)

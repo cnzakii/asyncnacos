@@ -188,6 +188,43 @@ async def test_a_refusal_after_a_reconnection_ends_the_watch_with_the_server_err
                 await anext(events)
 
 
+async def test_a_watch_started_after_a_refusal_watches_afresh_while_the_refused_one_is_still_open() -> None:
+    fake = FakeRpc()
+    fake.connect(abilities=_FUZZY)
+    refusing = True
+
+    def refuse_watches(request: ConfigFuzzyWatchRequest) -> ConfigFuzzyWatchResponse | ServerError:
+        if refusing and request.watch_type == "WATCH":
+            return ServerError("over limit", code=50311)
+        return ConfigFuzzyWatchResponse()
+
+    with anyio.fail_after(5):
+        async with _fuzzy(fake) as watches, watches.watch(_APPS) as old:
+            fake.answer(ConfigFuzzyWatchRequest, refuse_watches)
+            fake.connect(abilities=_FUZZY)
+            with pytest.raises(ServerError, match="over limit"):
+                await anext(old)
+            # The caller of the refused watch has not left its block yet when the server has room again.
+            refusing = False
+            async with watches.watch(_APPS) as new:
+                watches.synced(_sync(("app1+g", "ADD_CONFIG")))
+                first = await anext(new)
+                fake.connect(abilities=_FUZZY)
+                await fake.requested(ConfigFuzzyWatchRequest, 5)
+                await wait_all_tasks_blocked()
+        await wait_all_tasks_blocked()
+
+    assert first == _event("added", "app1")
+    assert _watches(fake) == [
+        ("session-1", "WATCH", True, []),
+        ("session-2", "WATCH", True, []),
+        ("session-2", "CANCEL_WATCH", False, None),
+        ("session-2", "WATCH", True, []),
+        ("session-3", "WATCH", True, ["app1+g"]),
+        ("session-3", "CANCEL_WATCH", False, None),
+    ]
+
+
 async def test_the_last_watch_of_a_pattern_cancels_it_and_a_cancelled_one_leaves_it_to_the_background() -> None:
     fake = FakeRpc()
     fake.connect(abilities=_FUZZY)
@@ -281,6 +318,20 @@ async def test_a_watch_ended_by_a_server_without_fuzzy_watch_sends_no_cancel_the
         async with _fuzzy(fake) as watches:
             with pytest.raises(UnsupportedError):
                 await _read_until_unsupported(fake, watches)
+            await wait_all_tasks_blocked()
+
+    assert _watches(fake) == [("session-1", "WATCH", True, [])]
+
+
+async def test_the_last_watch_that_leaves_on_a_server_without_fuzzy_watch_sends_no_cancel_there() -> None:
+    fake = FakeRpc()
+    fake.connect(abilities=_FUZZY)
+
+    with anyio.fail_after(5):
+        async with _fuzzy(fake) as watches:
+            async with watches.watch(_APPS):
+                # The watch leaves before the new session has ended it.
+                fake.connect(abilities={})
             await wait_all_tasks_blocked()
 
     assert _watches(fake) == [("session-1", "WATCH", True, [])]

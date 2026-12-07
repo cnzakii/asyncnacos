@@ -1,11 +1,15 @@
+from pathlib import Path
+
 import anyio
 import msgspec
 import pytest
 from support.memory_storage import MemoryStorage
 from support.tasks import wait_all_tasks_blocked
 
+import asyncnacos.storage.file as file_storage
 from asyncnacos.core.local import LocalData
 from asyncnacos.exceptions import AuthError, ServerError, UnavailableError
+from asyncnacos.storage import FileStorage
 from asyncnacos.storage.base import StorageKey
 
 pytestmark = pytest.mark.anyio
@@ -170,12 +174,12 @@ async def test_a_value_equal_to_the_one_last_saved_for_its_key_is_not_saved_agai
 
 
 class _FailingOnceStorage(MemoryStorage):
-    """A Storage whose first save raises."""
+    """A Storage whose first save fails, as the contract lets a failed write."""
 
     async def save_snapshot(self, key: StorageKey, data: bytes) -> None:
         if not self.saved:
             self.saved.append((key, b"failed"))
-            raise LookupError("bug")
+            raise OSError("No space left on device")
         await super().save_snapshot(key, data)
 
 
@@ -189,6 +193,36 @@ async def test_a_value_whose_save_failed_is_saved_when_remembered_again() -> Non
                 await wait_all_tasks_blocked()
 
     assert storage.snapshots == {_KEY: b'"1"'}
+
+
+async def test_a_file_that_could_not_be_written_once_is_written_when_its_value_is_remembered_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    storage = FileStorage(tmp_path)
+    write = file_storage._write
+    failures = [OSError("No space left on device")]
+
+    def write_unless_full(path: Path, data: bytes) -> None:
+        if failures:
+            raise failures.pop()
+        write(path, data)
+
+    monkeypatch.setattr(file_storage, "_write", write_unless_full)
+    with anyio.fail_after(5):
+        async with LocalData[str | None](storage, type=str | None, failover=_failover) as local:
+            local.remember(_KEY, "1")
+            await _saved(caplog, "Could not save the snapshot")
+            # The server sends the same value again, as each resync and each new session does.
+            local.remember(_KEY, "1")
+
+    assert await storage.load_snapshot(_KEY) == b'"1"'
+    assert [record.levelname for record in caplog.records] == ["ERROR"]
+
+
+async def _saved(caplog: pytest.LogCaptureFixture, message: str) -> None:
+    """Wait until the writer, which saves in a worker thread, has logged `message`."""
+    while not any(message in record.getMessage() for record in caplog.records):
+        await anyio.sleep(0.01)
 
 
 class _HeldFailingOnceStorage(MemoryStorage):

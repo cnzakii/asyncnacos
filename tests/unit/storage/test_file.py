@@ -296,53 +296,43 @@ async def test_save_never_rewrites_the_file_a_reader_has_open(tmp_path: Path) ->
 
 
 @pytest.mark.anyio
-async def test_failed_replace_logs_a_warning_and_removes_the_temp_file(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
+async def test_a_failed_replace_raises_os_error_and_removes_the_temp_file(tmp_path: Path) -> None:
     store = FileStorage(tmp_path)
     await store.save_snapshot(_key(), b'"old"')
     path = _only_file(tmp_path)
     path.unlink()
     (path / "blocker").mkdir(parents=True)
 
-    with caplog.at_level(logging.WARNING):
+    with pytest.raises(OSError, match=path.name):
         await store.save_snapshot(_key(), b'"new"')
 
-    assert [record.levelno for record in caplog.records] == [logging.WARNING]
     assert [entry.name for entry in path.parent.iterdir()] == [path.name]
 
 
 @_posix_only
 @pytest.mark.anyio
-async def test_failed_write_logs_a_warning_and_keeps_the_old_snapshot(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
+async def test_a_failed_write_raises_os_error_and_keeps_the_old_snapshot(tmp_path: Path) -> None:
     store = FileStorage(tmp_path)
     await store.save_snapshot(_key(), b'"old"')
     directory = _only_file(tmp_path).parent
     directory.chmod(0o500)
 
     try:
-        with caplog.at_level(logging.WARNING):
+        with pytest.raises(PermissionError):
             await store.save_snapshot(_key(), b'"new"')
     finally:
         directory.chmod(0o700)
 
-    assert [record.levelno for record in caplog.records] == [logging.WARNING]
     assert await store.load_snapshot(_key()) == b'"old"'
 
 
 @pytest.mark.anyio
-async def test_save_under_a_file_instead_of_a_directory_logs_instead_of_raising(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
+async def test_save_under_a_file_instead_of_a_directory_raises_os_error(tmp_path: Path) -> None:
     (tmp_path / "snapshot").write_bytes(b"not a directory")
     store = FileStorage(tmp_path)
 
-    with caplog.at_level(logging.WARNING):
+    with pytest.raises(OSError, match="snapshot"):
         await store.save_snapshot(_key(), b'"x"')
-
-    assert [record.levelno for record in caplog.records] == [logging.WARNING]
 
 
 @pytest.mark.anyio

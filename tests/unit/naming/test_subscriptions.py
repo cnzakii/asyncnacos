@@ -98,6 +98,30 @@ async def test_a_push_older_than_the_value_held_is_dropped() -> None:
     assert _ips(latest) == ["10.0.0.2"]
 
 
+async def test_the_stamps_of_a_new_session_are_compared_with_its_own_first_value_alone() -> None:
+    fake = FakeRpc()
+    server = FakeNamingServer(fake)
+    server.services[("g", "orders")] = [_A]
+    server.last_ref_time = 1_000_000
+    fake.connect()
+
+    with anyio.fail_after(5):
+        async with _subscriptions(fake) as subscriptions, subscriptions.subscribe(_KEY, (), None) as infos:
+            await anext(infos)
+            # The client moves to a server whose clock is 5 seconds behind, where another instance serves.
+            server.services[("g", "orders")] = [_B]
+            server.last_ref_time = 995_000
+            fake.connect()
+            moved = await anext(infos)
+            subscriptions.pushed(_push(last_ref_time=995_100))
+            emptied = await anext(infos)
+            subscriptions.pushed(_push(_B, last_ref_time=995_050))
+            subscriptions.pushed(_push(_A, last_ref_time=995_200))
+            latest = await anext(infos)
+
+    assert (_ips(moved), _ips(emptied), _ips(latest)) == (["10.0.0.2"], [], ["10.0.0.1"])
+
+
 async def test_a_push_that_beats_the_subscribe_response_is_kept() -> None:
     fake = FakeRpc()
     server = FakeNamingServer(fake)

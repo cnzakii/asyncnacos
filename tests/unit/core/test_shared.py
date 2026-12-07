@@ -4,7 +4,7 @@ from support.fake_rpc import FakeSession
 from support.helpers import FAST
 from support.tasks import wait_all_tasks_blocked
 
-from asyncnacos.core.shared import SharedEntries
+from asyncnacos.core.shared import EntryFailed, SharedEntries
 from asyncnacos.exceptions import ServerError, UnavailableError
 from asyncnacos.transport.rpc import Session
 from asyncnacos.utils.latest import Latest
@@ -13,7 +13,10 @@ pytestmark = pytest.mark.anyio
 
 
 class _Lifecycle:
-    """Records what a SharedEntries asks of it; `opening` and `closing` hold the calls while not set."""
+    """Records what a SharedEntries asks of it; `opening`, `closing` and `syncing` hold the calls while not set.
+
+    A call raises the error set for it; `sync_error` fails the syncs of entries alone, not their releases.
+    """
 
     def __init__(self) -> None:
         self.calls: list[str] = []
@@ -21,8 +24,11 @@ class _Lifecycle:
         self.opening.set()
         self.closing = anyio.Event()
         self.closing.set()
+        self.syncing = anyio.Event()
+        self.syncing.set()
         self.open_error: Exception | None = None
         self.close_error: Exception | None = None
+        self.sync_error: Exception | None = None
         self._count = Latest(0)
 
     def create(self, key: str) -> list[str]:
@@ -42,6 +48,9 @@ class _Lifecycle:
 
     async def sync(self, session: Session, key: str, value: list[str] | None) -> None:
         self._record(f"sync {key} {value}")
+        await self.syncing.wait()
+        if value is not None and self.sync_error is not None:
+            raise self.sync_error
 
     async def called(self, count: int) -> None:
         with anyio.fail_after(5):
@@ -271,3 +280,50 @@ async def test_a_join_whose_opener_was_cancelled_opens_the_entry_again() -> None
             await held.wait()
 
     assert lifecycle.calls == ["open k", "open k", "close k"]
+
+
+async def test_an_entry_that_a_sync_fails_ends_and_the_next_join_opens_a_new_one() -> None:
+    lifecycle = _Lifecycle()
+    lifecycle.sync_error = EntryFailed()
+    shared = _shared(lifecycle)
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as task_group:
+            async with shared.join("k") as old:
+                task_group.start_soon(shared.serve, FakeSession("s1", {}))
+                await lifecycle.called(3)
+                await wait_all_tasks_blocked()
+                ended = dict(shared)
+                lifecycle.sync_error = None
+                async with shared.join("k") as new:
+                    during = dict(shared)
+                closed = lifecycle.calls[:]
+            await wait_all_tasks_blocked()
+            task_group.cancel_scope.cancel()
+
+    assert old is not new
+    assert (ended, during) == ({}, {"k": ["k"]})
+    # The users of the ended entry leave it without effect.
+    assert closed == lifecycle.calls == ["open k", "sync k ['k']", "sync k None", "open k", "close k"]
+
+
+async def test_an_entry_that_fails_as_its_last_user_leaves_is_released_once() -> None:
+    lifecycle = _Lifecycle()
+    lifecycle.syncing = anyio.Event()
+    lifecycle.sync_error = EntryFailed()
+    shared = _shared(lifecycle)
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as task_group:
+            with anyio.CancelScope() as scope:
+                async with shared.join("k"):
+                    task_group.start_soon(shared.serve, FakeSession("s1", {}))
+                    await lifecycle.called(2)
+                    scope.cancel()
+                    await anyio.sleep_forever()
+            lifecycle.syncing.set()
+            await lifecycle.called(3)
+            await wait_all_tasks_blocked()
+            task_group.cancel_scope.cancel()
+
+    assert lifecycle.calls == ["open k", "sync k ['k']", "sync k None"]

@@ -2,7 +2,7 @@
 
 import math
 import weakref
-from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Hashable, Iterable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Hashable, Iterable, Iterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Generic, NoReturn, TypeVar
 
@@ -36,9 +36,10 @@ class Reconciler(Generic[K, V]):
     synced again.
 
     A failure is kept to its key: the other keys are synced all the same, each failure is reported by the shared
-    policy with its key, and only the failed keys are synced again after the backoff, so `serve` never fails.
-    UnavailableError says that no server answers, which the other keys would meet too, so it ends the round and
-    leaves every key not yet synced to the retry. A failure of `check` covers its whole batch.
+    policy with its key, and the failed key is synced again after a backoff of its own, so `serve` never fails
+    and a key marked meanwhile never waits for the retry of another. UnavailableError says that no server
+    answers, which the other keys would meet too, so it ends the round and leaves every key not yet synced to
+    one retry. A failure of `check` covers its whole batch, which is retried together.
 
     Every change of what the server holds for a key, by `sync`, by `check` or by an owner, happens while holding
     the lock of that key, `locked(key)`, so that changes reach the server in the order they were made. A sync
@@ -61,7 +62,7 @@ class Reconciler(Generic[K, V]):
             sync: Makes the server hold the value of one key on a session; it raises to have the key retried.
             wanted: What the client wants, read as each key is synced; the client keeps changing it.
             action: What a sync does, for the log, completing "Could not ...".
-            backoff: The delays between rounds that failed.
+            backoff: The delays between the retries of a failed key.
             resync: Seconds between syncs of every wanted key, or None to sync only marked keys.
             check: Runs first for each round of marked keys, which it narrows down to those it returns; None
                 syncs every marked key.
@@ -97,51 +98,55 @@ class Reconciler(Generic[K, V]):
         what that connection held went with it.
         """
         self._marked = set(self._wanted)
-        delays = self._backoff.delays()
+        # When each failed key is synced again, and the delays of its later retries; the keys that one failure
+        # left share both.
+        retries: dict[K, tuple[float, Iterator[float]]] = {}
         resync_at = self._next_resync()
         while True:
             if not self._marked:
-                with anyio.move_on_after(resync_at - anyio.current_time()):
+                wake_at = min([resync_at, *(retry_at for retry_at, _ in retries.values())])
+                with anyio.move_on_after(wake_at - anyio.current_time()):
                     await self._wake.wait()
             self._wake = anyio.Event()
-            if anyio.current_time() >= resync_at:
+            now = anyio.current_time()
+            if now >= resync_at:
                 self._marked.update(self._wanted)
                 resync_at = self._next_resync()
+            self._marked.update(key for key, (retry_at, _) in retries.items() if retry_at <= now)
             batch, self._marked = self._marked, set()
-            failed, failures = await self._round(session, batch)
-            if not failed:
-                report_recovery()
-                delays = self._backoff.delays()
-                continue
-            self._marked.update(failed)
-            delay = next(delays)
-            for action, exc in failures:
+            failures = await self._round(session, batch)
+            failed: dict[K, tuple[float, Iterator[float]]] = {}
+            for keys, action, exc in failures:
+                _, delays = retries.get(keys[0], (0.0, self._backoff.delays()))
+                delay = next(delays)
                 report_failure(exc, action, delay)
-            await anyio.sleep(delay)
+                failed.update(dict.fromkeys(keys, (anyio.current_time() + delay, delays)))
+            for key in batch:
+                retries.pop(key, None)
+            retries.update(failed)
+            if not retries:
+                report_recovery()
 
     def _next_resync(self) -> float:
         return anyio.current_time() + (math.inf if self._resync is None else self._resync)
 
-    async def _round(self, session: Session, keys: Collection[K]) -> tuple[set[K], list[tuple[str, Exception]]]:
-        """Sync `keys`, and return those to retry with the failures to report, each with what failed."""
+    async def _round(self, session: Session, keys: Collection[K]) -> list[tuple[list[K], str, Exception]]:
+        """Sync `keys`, and return the failures, each with the keys it leaves to one retry and what failed."""
         try:
             pending = list(await self._checked(session, keys))
         except Exception as exc:
-            return set(keys), [(self._action, exc)]
-        failed: set[K] = set()
-        failures: list[tuple[str, Exception]] = []
+            return [(list(keys), self._action, exc)]
+        failures: list[tuple[list[K], str, Exception]] = []
         for index, key in enumerate(pending):
             try:
                 async with self.locked(key):
                     await self._sync(session, key, self._wanted.get(key))
             except UnavailableError as exc:
-                failed.update(pending[index:])
-                failures.append((self._action, exc))
+                failures.append((pending[index:], self._action, exc))
                 break
             except Exception as exc:
-                failed.add(key)
-                failures.append((f"{self._action} for {key!r}", exc))
-        return failed, failures
+                failures.append(([key], f"{self._action} for {key!r}", exc))
+        return failures
 
     async def _checked(self, session: Session, keys: Collection[K]) -> Iterable[K]:
         if self._check is None or not keys:

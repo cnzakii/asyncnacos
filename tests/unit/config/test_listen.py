@@ -1,7 +1,8 @@
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 
 import anyio
+import msgspec
 import pytest
 from support.fake_config import FakeConfigServer, md5
 from support.fake_rpc import FakeRpc
@@ -9,8 +10,9 @@ from support.helpers import FAST, unanswered
 from support.memory_storage import MemoryStorage
 from support.tasks import library_tasks, wait_all_tasks_blocked
 
+from asyncnacos.config.filters import ConfigFilter
 from asyncnacos.config.listen import Watches, failover_item, local_key
-from asyncnacos.config.models import ConfigItem, ConfigKey
+from asyncnacos.config.models import ConfigDraft, ConfigItem, ConfigKey
 from asyncnacos.core.local import LocalData
 from asyncnacos.core.sessions import each_session
 from asyncnacos.exceptions import AuthError, ServerError
@@ -29,13 +31,15 @@ _KEY = ConfigKey(data_id="d", group="g")
 
 
 @asynccontextmanager
-async def _watching(fake: FakeRpc, storage: MemoryStorage | None = None, **options: float) -> AsyncGenerator[Watches]:
+async def _watching(
+    fake: FakeRpc, storage: MemoryStorage | None = None, *, filters: Sequence[ConfigFilter] = (), **options: float
+) -> AsyncGenerator[Watches]:
     async with (
         fake.open(unanswered) as rpc,
         LocalData[ConfigItem | None](storage, type=ConfigItem | None, failover=failover_item) as local,
         anyio.create_task_group() as task_group,
     ):
-        watches = Watches(rpc, local, namespace="ns", filters=(), backoff=FAST, timeout=1.0, **options)
+        watches = Watches(rpc, local, namespace="ns", filters=filters, backoff=FAST, timeout=1.0, **options)
         task_group.start_soon(each_session, rpc, watches.serve)
         task_group.start_soon(watches.follow_failover)
         await wait_all_tasks_blocked()
@@ -152,6 +156,41 @@ async def test_a_configuration_the_server_refuses_to_read_keeps_no_other_change_
             changed = [await anext(each) for index, each in enumerate(values) if index != 2]
 
     assert changed == [_item("b", data_id=key.data_id) for key in keys if key.data_id != "d2"]
+
+
+class _BusyOnce:
+    """A filter that reads content in upper case, and fails the next read while `busy`."""
+
+    busy = False
+
+    def on_publish(self, draft: ConfigDraft) -> ConfigDraft:
+        return draft
+
+    def on_read(self, item: ConfigItem) -> ConfigItem:
+        if self.busy:
+            self.busy = False
+            raise RuntimeError("the key store is busy")
+        return msgspec.structs.replace(item, content=item.content.upper())
+
+
+async def test_a_change_that_a_filter_failed_on_once_reaches_the_watch_at_the_retry() -> None:
+    fake = FakeRpc()
+    server = FakeConfigServer(fake)
+    server.contents[("d", "g")] = "a"
+    fake.connect()
+    key_store = _BusyOnce()
+
+    with anyio.fail_after(5):
+        async with _watching(fake, filters=(key_store,)) as watches, watches.watch(_KEY) as values:
+            first = await anext(values)
+            server.contents[("d", "g")] = "b"
+            key_store.busy = True
+            watches.changed(_KEY)
+            second = await anext(values)
+
+    assert [None if item is None else item.content for item in (first, second)] == ["A", "B"]
+    # The retry listens with the md5 of the content that the watch shows, so the server names the key again.
+    assert len(fake.sent_of(ConfigQueryRequest)) == 3
 
 
 async def test_a_watch_that_ends_while_a_new_session_replays_it_is_not_left_listening() -> None:

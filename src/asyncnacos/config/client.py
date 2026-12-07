@@ -299,7 +299,8 @@ class ConfigClient:
         reader that falls behind gets at most one pending event per key, and none for a key that came and went
         meanwhile. Watches of one pattern share one watch on the server, which is watched again after each
         reconnection. It needs a Nacos 3 server; the iteration ends when the client closes, and raises when the
-        client reconnects to a server that cannot keep the watch.
+        client reconnects to a server that cannot keep the watch, which a watch started afterwards does not
+        inherit.
 
         Args:
             data_id_pattern: The pattern of the data ids.

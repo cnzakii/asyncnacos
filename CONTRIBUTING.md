@@ -59,8 +59,9 @@ It also runs the unit tests with the lowest dependency versions that
 - Protocol and behavior follow official Nacos, its server and official clients
   at their latest release; link the upstream source or document a change
   relies on. The API follows ordinary Python practice.
-- Anything that holds state on the server or runs in the background is an
-  `async with` block, and server pushes are read with `async for`. A failed
+- Anything that holds state on the server or runs in the background belongs
+  to an `async with` block, its own or the client's, and server pushes are
+  read with `async for`. A failed
   call or block raises; background work that retries logs its failures, and
   what it cannot recover from, such as a lost lock, still raises.
 - Ruff and ty check the code; public APIs have Google-style docstrings that

@@ -28,9 +28,10 @@ class LocalData(Generic[V]):
     any reason but a refused permission, takes the last snapshot. What the server sent is only remembered by the
     caller; a writer task of this object saves the latest remembered value of each key, so that a caller, such as
     a push handler, never waits for the disk, and skips a value equal to the one last saved for its key, which it
-    keeps in memory. The writer runs while the object is entered with `async with`; leaving normally saves what is still
-    pending, while an exception or a cancellation drops it. Without a storage, there is no failover data, no
-    snapshot is kept and a read fails when the server does.
+    keeps in memory. A save that fails is reported by the shared policy, as an error with its traceback, and the
+    next value remembered for its key is saved even when it is equal. The writer runs while the object is entered
+    with `async with`; leaving normally saves what is still pending, while an exception or a cancellation drops
+    it. Without a storage, there is no failover data, no snapshot is kept and a read fails when the server does.
     """
 
     def __init__(

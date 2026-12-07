@@ -319,14 +319,16 @@ async def _call(
     timeout: float,
     client_ip: str,
 ) -> Response:
+    task = asyncio.current_task()
+    cancellations = 0 if task is None else task.cancelling()
     try:
         data = await _grpc(method(encode(message, headers, client_ip), timeout=timeout))
     except grpc.aio.AioRpcError as exc:
         raise UnavailableError(f"{type(message).__name__} to {address} failed: {exc.code().name}") from exc
     except asyncio.CancelledError:
-        # grpc.aio also cancels the calls of a channel that closes; only a cancellation of this task propagates.
-        task = asyncio.current_task()
-        if task is not None and task.cancelling():
+        # grpc.aio also cancels the calls of a channel that closes; only a cancellation that this task received
+        # during the call propagates. One it received before still counts while its shielded cleanup sends this.
+        if task is not None and task.cancelling() > cancellations:
             raise
         raise UnavailableError(f"{type(message).__name__} to {address} failed: the connection closed") from None
     response, _ = decode(data)

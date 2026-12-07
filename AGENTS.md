@@ -21,7 +21,9 @@ agent needs beyond them.
 ## Design Rules
 
 - Whatever holds state on the server or runs in the background belongs to an
-  `async with` block, and leaving the block undoes it, normally or not. Pushes
+  `async with` block, either its own or the client's, and leaving the block
+  undoes it, normally or not. What belongs to the client's block, such as a
+  lease that `acquire` returns, is undone earlier by an explicit call. Pushes
   are read with `async for`, never through callbacks.
 - Nothing degrades silently: a rejected request or a lost lock reaches the
   caller as an exception from the exceptions module. Background work that

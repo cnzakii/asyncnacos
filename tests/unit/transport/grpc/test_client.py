@@ -186,6 +186,39 @@ async def test_a_call_cut_by_a_lost_connection_is_retried_on_the_next_one(nacos:
     assert len(nacos.connections) == 2
 
 
+async def test_a_call_from_the_shielded_cleanup_of_a_cancelled_task_is_retried_when_its_connection_is_lost(
+    nacos: FakeNacos,
+) -> None:
+    received = anyio.Event()
+
+    async def hang_once(request: ConfigQueryRequest, headers: Mapping[str, str]) -> Response:
+        if not received.is_set():
+            received.set()
+            await anyio.sleep_forever()
+        return ConfigQueryResponse(content="again")
+
+    async def drop_when_received() -> None:
+        await received.wait()
+        nacos.connections[0].drop()
+
+    nacos.handle(ConfigQueryRequest, hang_once)
+    responses: list[Response] = []
+    with anyio.fail_after(5):
+        async with _connect([nacos.address], timeout=3.0) as rpc, anyio.create_task_group() as task_group:
+            task_group.start_soon(drop_when_received)
+            with anyio.CancelScope() as scope:
+                scope.cancel()
+                try:
+                    await anyio.sleep_forever()
+                finally:
+                    # The cancellation that the task received before still counts while this runs.
+                    with anyio.CancelScope(shield=True):
+                        responses.append(await rpc.request(ConfigQueryRequest(), resource=_RESOURCE))
+
+    assert responses == [ConfigQueryResponse(content="again")]
+    assert len(nacos.connections) == 2
+
+
 async def test_a_request_on_a_session_is_answered_on_it(nacos: FakeNacos) -> None:
     nacos.handle(ConfigQueryRequest, _Script())
 

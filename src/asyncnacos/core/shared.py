@@ -13,13 +13,17 @@ from asyncnacos.utils.backoff import Backoff
 
 from .reconcile import Check, Reconciler
 
-__all__ = ["EntryLifecycle", "SharedEntries"]
+__all__ = ["EntryFailed", "EntryLifecycle", "SharedEntries"]
 
 _logger = logging.getLogger(__name__)
 
 K = TypeVar("K", bound=Hashable)
 K_contra = TypeVar("K_contra", bound=Hashable, contravariant=True)
 V = TypeVar("V")
+
+
+class EntryFailed(Exception):
+    """Raised by `EntryLifecycle.sync` for an entry that a session cannot hold, after telling its users why."""
 
 
 class EntryLifecycle(Protocol[K_contra, V]):
@@ -38,7 +42,11 @@ class EntryLifecycle(Protocol[K_contra, V]):
         ...
 
     async def sync(self, session: Session, key: K_contra, value: V | None) -> None:
-        """Make `session` hold the entry of `key`, or release it when `value` is None; see Reconciler."""
+        """Make `session` hold the entry of `key`, or release it when `value` is None; see Reconciler.
+
+        Raises:
+            EntryFailed: The session cannot hold the entry, whose users were told so; the entry then ends.
+        """
         ...
 
 
@@ -60,7 +68,9 @@ class SharedEntries(Mapping[K, V]):
     join starts afresh. The last user that leaves normally closes the entry on the server within the timeout; a
     user that leaves by an exception or a cancellation leaves the release to the reconciler, which also takes
     over a close that failed or timed out. The reconciler replays every entry on each new session and resyncs
-    them periodically through `EntryLifecycle.sync`. Opening, closing and syncing a key exclude one another.
+    them periodically through `EntryLifecycle.sync`. An entry that a sync fails with EntryFailed ends: it leaves
+    the mapping, the session releases it, the next join of its key opens a new entry, and its users leave it
+    without effect. Opening, closing and syncing a key exclude one another.
 
     The mapping holds the value of every key that has an entry, including one still opening.
     """
@@ -90,7 +100,7 @@ class SharedEntries(Mapping[K, V]):
         self._values: dict[K, V] = {}
         self._entries: dict[K, _Entry[V]] = {}
         self._reconciler = Reconciler(
-            lifecycle.sync, self._values, action=action, backoff=backoff, resync=resync, check=check
+            self._sync, self._values, action=action, backoff=backoff, resync=resync, check=check
         )
 
     @asynccontextmanager
@@ -165,6 +175,15 @@ class SharedEntries(Mapping[K, V]):
                 self._remove(key)
                 self._reconciler.mark(key)
         return entry
+
+    async def _sync(self, session: Session, key: K, value: V | None) -> None:
+        try:
+            await self._lifecycle.sync(session, key, value)
+        except EntryFailed:
+            # A user that left meanwhile released the entry, or has the reconciler release it.
+            if self._values.get(key) is value:
+                self._remove(key)
+                await self._lifecycle.sync(session, key, None)
 
     def _leave(self, key: K, entry: _Entry[V]) -> bool:
         """Count one user out of `entry`, and return whether it was the last, which removes the entry."""

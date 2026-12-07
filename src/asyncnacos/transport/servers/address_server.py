@@ -38,7 +38,9 @@ class AddressServer:
             refresh: Seconds between polls.
             timeout: Seconds that each poll may take.
             http: The transport to poll with, which the caller keeps open around every `watch`. None creates an
-                HttpxTransport for the duration of each `watch` context.
+                HttpxTransport for the duration of each `watch` context. The `tls` of a client does not apply to
+                the address server: one whose certificate a private CA signed needs
+                `http=HttpxTransport(tls=TLS(ca=...))`.
 
         Raises:
             ValueError: `refresh` or `timeout` is not positive.

@@ -1,4 +1,5 @@
-"""ClientArgs, the arguments every service client takes, and Settings, their validated form."""
+"""ConnectionArgs, the arguments every client takes, ClientArgs, which adds those of the clients that keep data of
+a namespace, and Settings, their validated form."""
 
 import sys
 from collections.abc import Sequence
@@ -19,21 +20,20 @@ if sys.version_info >= (3, 12):
 else:
     from typing_extensions import Unpack
 
-__all__ = ["ClientArgs", "Settings", "Unpack"]
+__all__ = ["ClientArgs", "ConnectionArgs", "Settings", "Unpack"]
 
 _NAME = r"\A[\w.:-]*\Z"
 _CONTEXT_PATH = r"\A(/[^/?#\s]+)*\Z"
 
 
-class ClientArgs(TypedDict):
-    """The keyword arguments that `ConfigClient`, `NamingClient` and `LockClient` share.
+class ConnectionArgs(TypedDict):
+    """The keyword arguments that every client takes, and all that `LockClient` takes: how to reach the servers.
 
     Constructing a client only validates them; nothing connects until the client is entered.
 
     Attributes:
         servers: Where the client learns the servers: a ServerSource such as `AddressServer`, or `host[:port]`
             strings, whose default port is 8848.
-        namespace: The namespace id, empty for the public one; letters, digits and `_-.:` only.
         auth: The credentials of the requests, such as `PasswordAuth`, or None (the default) when the servers need
             none.
         tls: TLS settings of the gRPC channels and of the `HttpxTransport` the client creates, or None (the default)
@@ -44,8 +44,6 @@ class ClientArgs(TypedDict):
         timeout: Seconds that entering waits for the first connection, and the time limit of each request,
             retries included; 3.0 by default.
         backoff: The delays between rounds of failed connection attempts and between retries of background work.
-        storage: Where snapshots of server data are saved and failover data is read, such as `FileStorage`, or None
-            (the default) to keep none.
         http: The transport of the login calls, which the caller keeps open around the client; None (the default)
             creates an `HttpxTransport` while the client is open, when `auth` is given, which ignores the proxy
             environment variables; pass a transport configured with a proxy to use one.
@@ -56,16 +54,28 @@ class ClientArgs(TypedDict):
     """
 
     servers: ServerSource | Sequence[str]
-    namespace: NotRequired[str]
     auth: NotRequired[AuthProvider | None]
     tls: NotRequired[TLS | None]
     http_scheme: NotRequired[Literal["http", "https"] | None]
     timeout: NotRequired[float]
     backoff: NotRequired[Backoff]
-    storage: NotRequired[Storage | None]
     http: NotRequired[HttpTransport | None]
     grpc_port_offset: NotRequired[int]
     context_path: NotRequired[str]
+
+
+class ClientArgs(ConnectionArgs):
+    """The keyword arguments that `ConfigClient` and `NamingClient` share: those of `ConnectionArgs`, and where
+    their data lives on the server and on this machine.
+
+    Attributes:
+        namespace: The namespace id, empty for the public one; letters, digits and `_-.:` only.
+        storage: Where snapshots of server data are saved and failover data is read, such as `FileStorage`, or None
+            (the default) to keep none.
+    """
+
+    namespace: NotRequired[str]
+    storage: NotRequired[Storage | None]
 
 
 class _Addresses(msgspec.Struct, frozen=True):
@@ -73,7 +83,7 @@ class _Addresses(msgspec.Struct, frozen=True):
 
 
 class Settings(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
-    """ClientArgs after validation, with the defaults filled in; see ClientArgs for each attribute."""
+    """ClientArgs after validation, with the defaults filled in; see it and ConnectionArgs for each attribute."""
 
     servers: ServerSource
     namespace: Annotated[str, msgspec.Meta(pattern=_NAME)] = ""
@@ -99,3 +109,15 @@ class Settings(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
         if servers is not None and not isinstance(servers, ServerSource):
             arguments["servers"] = StaticServers(msgspec.convert({"servers": servers}, _Addresses).servers)
         return msgspec.convert(arguments, cls)
+
+    @classmethod
+    def from_connection_args(cls, **kwargs: Unpack[ConnectionArgs]) -> Self:
+        """Validate the arguments of the constructor of a client that takes `ConnectionArgs` alone.
+
+        Raises:
+            ValueError: As `from_args` raises; `namespace` and `storage` are unknown arguments here.
+        """
+        unknown = sorted(kwargs.keys() - ConnectionArgs.__required_keys__ - ConnectionArgs.__optional_keys__)
+        if unknown:
+            raise ValueError(f"Object contains unknown field `{unknown[0]}`")
+        return cls.from_args(**kwargs)

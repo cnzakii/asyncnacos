@@ -112,6 +112,27 @@ async def test_the_later_block_describes_an_instance_both_blocks_register() -> N
     ]
 
 
+async def test_leaving_a_block_keeps_the_description_of_the_later_of_the_blocks_still_open() -> None:
+    fake = FakeRpc()
+    FakeNamingServer(fake)
+    fake.connect()
+    again = Instance(ip=A.ip, port=A.port, metadata={"zone": "b"})
+
+    with anyio.fail_after(5):
+        async with (
+            _registrations(fake) as registrations,
+            registrations.register(_KEY, (A,)),
+            registrations.register(_KEY, (again,)),
+        ):
+            # A third block registers what the first one does, and leaves.
+            async with registrations.register(_KEY, (A,)):
+                pass
+            held = fake.sent_of(wire.InstanceRequest)[-1].instance
+
+    assert held is not None
+    assert held.metadata == {"zone": "b"}
+
+
 async def test_a_refused_registration_raises_and_restores_what_the_other_blocks_hold() -> None:
     fake = FakeRpc()
     server = FakeNamingServer(fake)
