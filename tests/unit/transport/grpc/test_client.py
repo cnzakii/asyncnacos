@@ -495,8 +495,13 @@ async def test_client_detection_is_answered_by_the_transport_and_other_pushes_by
 async def test_request_without_a_connection_raises_unavailable(nacos: FakeNacos) -> None:
     with anyio.fail_after(5):
         async with _connect([nacos.address]) as rpc:
+            async with aclosing(rpc.sessions()) as sessions:
+                session = await anext(sessions)
             nacos.refuse = True
             nacos.connections[0].drop()
+            # Sent before the client sees the drop, the request would go out on the closing connection, its outcome
+            # unknown; this test is about a client that knows it has no connection.
+            await session.wait_closed()
             with pytest.raises(UnavailableError, match=r"HealthCheckRequest was not handled within 0\.3 s") as raised:
                 await rpc.request(HealthCheckRequest(), resource=_RESOURCE, timeout=0.3)
 
