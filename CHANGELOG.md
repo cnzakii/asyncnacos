@@ -53,6 +53,19 @@ User-visible changes to asyncnacos are recorded here.
   that server's clock is behind the previous one's.
 - A watch, subscription or registration that the server keeps refusing no
   longer delays the others by up to 5 seconds.
+- A request that timed out and reached the server after the requests that
+  followed it is corrected within 3 minutes: subscriptions are now made again
+  every 3 minutes, as watches are listened to, and a service whose
+  registration, deregistration or unsubscription failed or was cut is sent
+  again 3 minutes later. Before, such a request could leave an instance
+  registered after its `register` block had left, or a subscription without
+  pushes, until the connection closed.
+- `publish` with `cas_md5` is not sent again when the connection fails after
+  the request was sent: it raises `UnavailableError`, since the outcome is
+  unknown, instead of `ConflictError` for a write that succeeded.
+- Failover data that cannot be read, or that a configuration filter fails on,
+  no longer keeps the other watched keys from their failover data; the log
+  names the key.
 - A request sent while a cancelled task cleans up, such as an unsubscription,
   is retried when the connection drops under it, instead of being dropped.
 - `try_lock` raises `UnavailableError` once the timeout of the client has

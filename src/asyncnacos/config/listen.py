@@ -160,7 +160,7 @@ class Watches:
 
     Watches of one key share one entry, which is read when the first watch starts, as `ConfigClient.get` reads,
     and listened to on the server by batches of at most 3000 keys. A change push, the start of a watch and each
-    new session have the key checked; every `resync` seconds, all of them are. Each key that the server says
+    new session have the key checked; every `RESYNC` seconds, each of them is. Each key that the server says
     changed is read again on its own, so that one that cannot be read keeps no other from its watches. The
     failover data of every watched key is read again every `failover_interval` seconds, whether a server is
     connected or not, and wins over the server while it exists; once it is deleted, the watches go back to the
@@ -176,7 +176,6 @@ class Watches:
         filters: Sequence[ConfigFilter],
         backoff: Backoff,
         timeout: float,
-        resync: float = 180.0,
         failover_interval: float = 5.0,
     ) -> None:
         """Prepare to watch; nothing is sent until a watch starts.
@@ -188,7 +187,6 @@ class Watches:
             filters: Applied in reverse order to what watches read.
             backoff: The delays between failed listens.
             timeout: Seconds that the end of the last watch of a key waits for the server to stop listening.
-            resync: Seconds between listens to every watched key.
             failover_interval: Seconds between reads of the failover data of the watched keys.
         """
         self._local = local
@@ -199,7 +197,6 @@ class Watches:
             listening,
             action="listen to the watched configurations",
             backoff=backoff,
-            resync=resync,
             timeout=timeout,
             check=listening.check,
         )

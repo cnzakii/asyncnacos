@@ -64,7 +64,7 @@ class _Lifecycle:
 
 
 def _shared(lifecycle: _Lifecycle, *, timeout: float = 1.0) -> SharedEntries[str, list[str]]:
-    return SharedEntries(lifecycle, action="sync", backoff=FAST, resync=None, timeout=timeout)
+    return SharedEntries(lifecycle, action="sync", backoff=FAST, timeout=timeout)
 
 
 async def test_joins_of_a_key_share_one_open_and_the_last_normal_leave_closes_it() -> None:

@@ -157,7 +157,9 @@ await config.remove("app.yaml")
 ```
 
 The server may acknowledge a publish some tens to hundreds of milliseconds
-before a read sees it.
+before a read sees it. A publish with `cas_md5` whose connection fails raises
+`UnavailableError` without being sent again, because the server may have
+written it; read the configuration to find out.
 
 ### Watch
 

@@ -13,6 +13,7 @@ from support.tasks import library_tasks, wait_all_tasks_blocked
 from asyncnacos.config.filters import ConfigFilter
 from asyncnacos.config.listen import Watches, failover_item, local_key
 from asyncnacos.config.models import ConfigDraft, ConfigItem, ConfigKey
+from asyncnacos.core import reconcile
 from asyncnacos.core.local import LocalData
 from asyncnacos.core.sessions import each_session
 from asyncnacos.exceptions import AuthError, ServerError
@@ -274,13 +275,16 @@ async def test_a_failed_unlisten_does_not_raise_and_is_retried_in_the_background
     assert _listens(fake, "session-1") == [(True, ["d"]), (False, ["d"]), (False, ["d"])]
 
 
-async def test_every_watched_key_is_listened_to_again_after_the_resync_interval() -> None:
+async def test_every_watched_key_is_listened_to_again_after_the_resync_interval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(reconcile, "RESYNC", 0.05)
     fake = FakeRpc()
     FakeConfigServer(fake)
     fake.connect()
 
     with anyio.fail_after(5):
-        async with _watching(fake, resync=0.05) as watches, watches.watch(_KEY):
+        async with _watching(fake) as watches, watches.watch(_KEY):
             await fake.requested(ConfigBatchListenRequest, 3)
 
     assert _listens(fake, "session-1")[:3] == [(True, ["d"])] * 3
@@ -437,3 +441,30 @@ async def _fail_once_listened(fake: FakeRpc, watches: Watches) -> None:
     async with watches.watch(_KEY):
         await fake.requested(ConfigBatchListenRequest)
         raise LookupError
+
+
+async def test_a_watch_cancelled_while_the_server_is_asked_about_its_change_is_unlistened_instead_of_read() -> None:
+    fake = FakeRpc()
+    server = FakeConfigServer(fake)
+    server.contents[("d", "g")] = "a"
+    fake.connect()
+
+    with anyio.fail_after(5):
+        async with _watching(fake) as watches:
+            with anyio.CancelScope() as scope:
+                async with watches.watch(_KEY):
+                    await fake.requested(ConfigBatchListenRequest)
+                    await wait_all_tasks_blocked()
+                    server.contents[("d", "g")] = "b"
+                    server.listening = anyio.Event()
+                    watches.changed(_KEY)
+                    await fake.requested(ConfigBatchListenRequest, 2)
+                    scope.cancel()
+                    await anyio.sleep_forever()
+            server.listening.set()
+            await fake.requested(ConfigBatchListenRequest, 3)
+            await wait_all_tasks_blocked()
+
+    assert _listens(fake, "session-1") == [(True, ["d"]), (True, ["d"]), (False, ["d"])]
+    # The read of the first watch alone: the change is not read for a watch that ended.
+    assert len(fake.sent_of(ConfigQueryRequest)) == 1

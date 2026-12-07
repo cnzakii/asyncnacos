@@ -64,12 +64,16 @@ class Rpc(Protocol):
         headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
         session: Session | None = None,
+        idempotent: bool = True,
     ) -> R:
         """Send a request, signed for `resource`, and return its successful response.
 
-        Without `session`, the request waits for a session and is retried on transport failures and on a connection
-        the server no longer knows, which is replaced first, all within the timeout. With `session`, it goes on that
-        session alone and is never retried, so that a successful answer certainly came on it.
+        Without `session`, the request waits for a session and is sent again, all within the timeout, when the
+        transport fails and when the server no longer knows the connection, which is replaced first. A server that
+        no longer knows the connection has not handled the request, but one that the transport failed on may have,
+        so a request that is not `idempotent` is not sent again after a transport failure. With `session`, the
+        request goes on that session alone and is never sent again, so that a successful answer certainly came on
+        it.
 
         Args:
             message: The request.
@@ -78,6 +82,9 @@ class Rpc(Protocol):
                 signer replaces one of the same name.
             timeout: Seconds for the whole request, retries included; None uses the timeout of the transport.
             session: The session to send the request on, one that `sessions` yielded; None for any session.
+            idempotent: Whether a server that handles the request twice ends as if it handled it once, with the
+                same answer. False is for a request whose second handling fails or does harm, such as a
+                compare-and-swap.
 
         Returns:
             The response, of the type the request names.
@@ -87,7 +94,8 @@ class Rpc(Protocol):
             ServerError: The server answered with another failure; `code` holds its error code.
             UnavailableError: No session answered within the timeout, or the transport is closed. With `session`, also
                 at once when that session closed before the answer or failed in transport, or the server no
-                longer knows it, which closes it.
+                longer knows it, which closes it. Without `idempotent`, also at once when the transport failed
+                after the request was sent: a server may have handled it, so its outcome is unknown.
             ProtocolError: The server answered with a message of another type.
         """
         ...

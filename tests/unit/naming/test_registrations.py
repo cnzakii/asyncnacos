@@ -9,6 +9,7 @@ from support.fake_rpc import FakeRpc, Sent
 from support.helpers import FAST, unanswered
 from support.tasks import library_tasks, wait_all_tasks_blocked
 
+from asyncnacos.core import reconcile
 from asyncnacos.core.sessions import each_session
 from asyncnacos.exceptions import AuthError, NacosError, ServerError, UnavailableError
 from asyncnacos.naming.models import Instance, ServiceKey
@@ -359,3 +360,105 @@ async def test_a_block_entered_while_the_last_deregistration_is_on_its_way_regis
             leave.set()
 
     assert after == {_HELD: [("10.0.0.2", 2)]}
+
+
+async def test_a_registration_that_the_server_applies_after_the_deregistration_is_removed_by_the_resync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(reconcile, "RESYNC", 0.05)
+    fake = FakeRpc(timeout=0.05)
+    server = FakeNamingServer(fake)
+    fake.connect()
+    lost: list[wire.InstanceRequest] = []
+    ghosts: list[dict[tuple[str, str], list[tuple[str, int]]]] = []
+
+    async def instance(request: wire.InstanceRequest) -> Response | NacosError:
+        if request.type == "registerInstance" and not lost:
+            # The server takes longer to register than the client waits for it.
+            lost.append(request)
+            await anyio.sleep_forever()
+        response = await server._instance(request)
+        if lost and not ghosts:
+            # The deregistration that followed the lost request: the server now gets to that request.
+            await server._instance(lost[0])
+            ghosts.append(server.holding("session-1"))
+        return response
+
+    fake.answer(wire.InstanceRequest, instance)
+
+    with anyio.fail_after(5):
+        async with _registrations(fake) as registrations:
+            with pytest.raises(UnavailableError):
+                async with registrations.register(_KEY, (A,)):
+                    raise AssertionError("entered")
+            await fake.requested(wire.InstanceRequest, 3)
+            await wait_all_tasks_blocked()
+            after = server.holding("session-1")
+
+    assert (ghosts, after) == ([{_HELD: [("10.0.0.1", 1)]}], {})
+    assert [request.type for request in fake.sent_of(wire.InstanceRequest)] == [
+        "registerInstance",
+        "deregisterInstance",
+        "deregisterInstance",
+    ]
+
+
+async def test_a_registration_that_no_request_failed_on_is_not_sent_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(reconcile, "RESYNC", 0.05)
+    fake = FakeRpc()
+    server = FakeNamingServer(fake)
+    fake.connect()
+
+    with anyio.fail_after(5):
+        async with _registrations(fake) as registrations, registrations.register(_KEY, (A,)):
+            server.failures.append(ServerError("refused", code=500))
+            with pytest.raises(ServerError, match="refused"):
+                async with registrations.register(ServiceKey(service="users", group="g"), (B,)):
+                    raise AssertionError("entered")
+            # The refused service is deregistered at once and an interval later, which the other one lasted too.
+            await fake.requested(wire.InstanceRequest, 4)
+            await wait_all_tasks_blocked()
+            sent = Counter(request.service_name for request in fake.sent_of(wire.InstanceRequest))
+
+    assert sent == {"orders": 1, "users": 3}
+
+
+async def test_a_block_that_leaves_behind_the_deregistration_of_a_new_session_has_nothing_left_to_deregister() -> None:
+    fake = FakeRpc()
+    server = FakeNamingServer(fake)
+    fake.connect()
+    leave_a, leave_b = anyio.Event(), anyio.Event()
+
+    async def hold(registrations: Registrations, instance: Instance, leave: anyio.Event) -> None:
+        async with registrations.register(_KEY, (instance,)):
+            await leave.wait()
+
+    with anyio.fail_after(5):
+        async with _registrations(fake) as registrations, anyio.create_task_group() as task_group:
+            task_group.start_soon(hold, registrations, A, leave_a)
+            await fake.requested(wire.InstanceRequest)
+            task_group.start_soon(hold, registrations, B, leave_b)
+            await fake.requested(wire.BatchInstanceRequest)
+            await wait_all_tasks_blocked()
+            # The first block leaves and its update waits for the server, holding the lock of the service.
+            server.held = anyio.Event()
+            leave_a.set()
+            await fake.requested(wire.InstanceRequest, 2)
+            # The new session waits for the lock to replay the service, and the last block waits behind it.
+            fake.connect()
+            await wait_all_tasks_blocked()
+            leave_b.set()
+            await wait_all_tasks_blocked()
+            server.held.set()
+            await fake.requested(wire.InstanceRequest, 3)
+            await wait_all_tasks_blocked()
+            after = server.holding("session-2")
+
+    assert after == {}
+    assert [
+        (item.session, item.message.type) for item in fake.sent if isinstance(item.message, wire.InstanceRequest)
+    ] == [
+        ("session-1", "registerInstance"),
+        ("session-1", "registerInstance"),
+        ("session-2", "deregisterInstance"),
+    ]

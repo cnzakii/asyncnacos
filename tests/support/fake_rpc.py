@@ -35,12 +35,14 @@ class Sent(msgspec.Struct, frozen=True, kw_only=True):
         resource: The resource it was sent for.
         session: The id of the session it was answered on.
         headers: The extra headers it was sent with.
+        idempotent: Whether the transport may send it again.
     """
 
     message: Request[Any]
     resource: Resource
     session: str
     headers: dict[str, str] = msgspec.field(default_factory=dict)
+    idempotent: bool = True
 
 
 class FakeSession:
@@ -168,10 +170,11 @@ class FakeRpc:
         headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
         session: Session | None = None,
+        idempotent: bool = True,
     ) -> R:
-        """Answer a request; see `Rpc.request`."""
+        """Answer a request; see `Rpc.request`. The fake never sends a request again, idempotent or not."""
         limit = self._timeout if timeout is None else timeout
-        sent = Sent(message=message, resource=resource, session="", headers=dict(headers or {}))
+        sent = Sent(message=message, resource=resource, session="", headers=dict(headers or {}), idempotent=idempotent)
         with anyio.move_on_after(limit):
             if session is None:
                 return check_response(message, await self._answer(await self._wait_session(), sent))

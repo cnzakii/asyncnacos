@@ -51,7 +51,7 @@ class _Dialect:
 class FuzzyWatches(fuzzy.FuzzyWatches[ConfigKey, ConfigKeyEvent]):
     """The fuzzy watches of configurations of a client; see `asyncnacos.core.fuzzy.FuzzyWatches`."""
 
-    def __init__(self, rpc: Rpc, *, namespace: str, backoff: Backoff, timeout: float, resync: float = 180.0) -> None:
+    def __init__(self, rpc: Rpc, *, namespace: str, backoff: Backoff, timeout: float) -> None:
         """Prepare to watch; nothing is sent until a watch starts.
 
         Args:
@@ -59,7 +59,6 @@ class FuzzyWatches(fuzzy.FuzzyWatches[ConfigKey, ConfigKeyEvent]):
             namespace: The namespace of the client.
             backoff: The delays between failed watches.
             timeout: Seconds that the end of the last watch of a pattern waits for the server to cancel it.
-            resync: Seconds between renewals of every watched pattern.
         """
         super().__init__(
             rpc,
@@ -68,7 +67,6 @@ class FuzzyWatches(fuzzy.FuzzyWatches[ConfigKey, ConfigKeyEvent]):
             action="watch the fuzzy patterns",
             backoff=backoff,
             timeout=timeout,
-            resync=resync,
         )
 
     def watch(self, watched: ConfigPattern) -> AbstractAsyncContextManager[AsyncIterator[ConfigKeyEvent]]:

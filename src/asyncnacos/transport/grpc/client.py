@@ -122,6 +122,7 @@ class _GrpcRpc:
         headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
         session: Session | None = None,
+        idempotent: bool = True,
     ) -> R:
         """Send a request; see `Rpc.request`."""
         limit = self._timeout if timeout is None else timeout
@@ -129,6 +130,8 @@ class _GrpcRpc:
         if session is not None:
             # The sessions of this Rpc are its connections.
             return await self._request_on(cast(Connection, session), message, headers, limit)
+        # A server that fails to answer a request may have handled it all the same.
+        doubt = "" if idempotent else "; the server may have handled the request, which is not sent again"
         failure = "no connection was ready"
         unknown: Connection | None = None
         with anyio.move_on_after(limit):
@@ -136,11 +139,13 @@ class _GrpcRpc:
                 if attempt:
                     await anyio.sleep(min(_RETRY_DELAY, limit / 3))
                 connection = await _connection(self._current, unknown)
-                failure = f"{connection.address} did not answer"
+                failure = f"{connection.address} did not answer{doubt}"
                 try:
                     response = await connection.request(message, headers=headers, timeout=limit)
                 except UnavailableError as exc:
-                    failure = exc.message
+                    failure = f"{exc.message}{doubt}"
+                    if not idempotent:
+                        break
                     _logger.debug("%s failed on attempt %d: %s", type(message).__name__, attempt + 1, failure)
                     continue
                 if self._known(connection, response):

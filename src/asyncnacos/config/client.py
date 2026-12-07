@@ -84,7 +84,8 @@ class Configs:
             addition_map=addition,
         )
         try:
-            await self._rpc.request(request, resource=self._resource(draft.key))
+            # A compare-and-swap that a server handled would fail when sent again, for a write that succeeded.
+            await self._rpc.request(request, resource=self._resource(draft.key), idempotent=cas_md5 is None)
         except ServerError as exc:
             if cas_md5 is None or not exc.message.lower().startswith(_CAS_FAILED):
                 raise
@@ -230,6 +231,9 @@ class ConfigClient:
         The server may acknowledge the write before `get` and `watch` can see it, by some tens to hundreds of
         milliseconds, so a read right after a publish may still return the previous content.
 
+        A publish that the connection fails on is sent again within the timeout, except one with `cas_md5`: the
+        server may have written it, and would then refuse it the second time.
+
         Args:
             data_id: The data id: letters, digits and `_-.:`.
             content: The content, which must not be blank.
@@ -241,7 +245,9 @@ class ConfigClient:
         Raises:
             ValueError: `data_id`, `group` or `content` is invalid.
             ConflictError: The stored content no longer has the MD5 `cas_md5`.
-            UnavailableError: No server answered.
+            UnavailableError: No server answered. With `cas_md5`, also when the connection failed after the
+                publish was sent: the outcome is then unknown, and reading the configuration tells whether it
+                was written.
             AuthError: The server refused the permission.
             ServerError: The server answered with another failure.
         """

@@ -11,11 +11,13 @@ from support.helpers import FAST, unanswered
 from support.memory_storage import MemoryStorage
 from support.tasks import library_tasks, wait_all_tasks_blocked
 
+from asyncnacos.core import reconcile
 from asyncnacos.core.local import LocalData
 from asyncnacos.core.sessions import each_session
-from asyncnacos.exceptions import AuthError, ServerError, UnavailableError
+from asyncnacos.exceptions import AuthError, NacosError, ServerError, UnavailableError
 from asyncnacos.naming.models import ServiceInfo, ServiceInstance, ServiceKey
 from asyncnacos.naming.subscriptions import Subscriptions, failover_info, local_key, query, select
+from asyncnacos.protocol import Response
 from asyncnacos.protocol.messages import naming as wire
 
 pytestmark = pytest.mark.anyio
@@ -194,6 +196,47 @@ async def test_a_cancelled_subscription_is_unsubscribed_in_the_background() -> N
             after = server.subscribed["session-1"]
 
     assert after == set()
+
+
+async def test_an_unsubscription_that_the_server_applies_after_a_new_subscription_is_corrected_by_the_resync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(reconcile, "RESYNC", 0.05)
+    fake = FakeRpc(timeout=0.05)
+    server = FakeNamingServer(fake)
+    fake.connect()
+    lost: list[wire.SubscribeServiceRequest] = []
+    unsubscribed_late, corrected = anyio.Event(), anyio.Event()
+
+    async def subscribe(request: wire.SubscribeServiceRequest) -> Response | NacosError:
+        if not request.subscribe and not lost:
+            # The server takes longer to unsubscribe than the client waits for it.
+            lost.append(request)
+            await anyio.sleep_forever()
+        response = await server._subscribe(request)
+        if request.subscribe and unsubscribed_late.is_set():
+            corrected.set()
+        elif request.subscribe and lost:
+            # The first subscription after the lost request: the server now gets to that request.
+            await server._subscribe(lost[0])
+            unsubscribed_late.set()
+        return response
+
+    fake.answer(wire.SubscribeServiceRequest, subscribe)
+
+    with anyio.fail_after(5):
+        async with _subscriptions(fake) as subscriptions:
+            async with subscriptions.subscribe(_KEY, (), None):
+                pass
+            # The lost unsubscription, then the one of the reconciler, which the server applies.
+            await fake.requested(wire.SubscribeServiceRequest, 3)
+            await wait_all_tasks_blocked()
+            async with subscriptions.subscribe(_KEY, (), None):
+                without_pushes = server.subscribed["session-1"].copy()
+                await corrected.wait()
+                after = server.subscribed["session-1"].copy()
+
+    assert (without_pushes, after) == (set(), {("g", "orders")})
 
 
 async def test_a_new_session_subscribes_again_and_takes_the_value() -> None:

@@ -186,6 +186,38 @@ async def test_a_call_cut_by_a_lost_connection_is_retried_on_the_next_one(nacos:
     assert len(nacos.connections) == 2
 
 
+async def test_a_request_that_is_not_idempotent_is_not_sent_again_after_its_connection_was_lost(
+    nacos: FakeNacos,
+) -> None:
+    async def drop_and_hang(request: ConfigQueryRequest, headers: Mapping[str, str]) -> Response:
+        nacos.connections[0].drop()
+        await anyio.sleep_forever()
+        raise AssertionError("unreachable")
+
+    nacos.handle(ConfigQueryRequest, drop_and_hang)
+    with anyio.fail_after(5):
+        async with _connect([nacos.address], timeout=3.0) as rpc:
+            with pytest.raises(UnavailableError, match="the server may have handled the request"):
+                await rpc.request(ConfigQueryRequest(), resource=_RESOURCE, idempotent=False)
+            await nacos.connected(2)
+
+    assert nacos.received_types().count("ConfigQueryRequest") == 1
+
+
+async def test_a_request_that_is_not_idempotent_is_sent_again_when_the_server_no_longer_knew_the_connection(
+    nacos: FakeNacos,
+) -> None:
+    # The server answers so before it handles the request.
+    nacos.handle(ConfigQueryRequest, _Script(ErrorResponse(result_code=500, error_code=301)))
+
+    with anyio.fail_after(5):
+        async with _connect([nacos.address]) as rpc:
+            response = await rpc.request(ConfigQueryRequest(), resource=_RESOURCE, idempotent=False)
+
+    queries = [item.connection_id for item in nacos.received if isinstance(item.message, ConfigQueryRequest)]
+    assert (response, queries) == (ConfigQueryResponse(content="x"), ["conn-1", "conn-2"])
+
+
 async def test_a_call_from_the_shielded_cleanup_of_a_cancelled_task_is_retried_when_its_connection_is_lost(
     nacos: FakeNacos,
 ) -> None:

@@ -106,22 +106,27 @@ async def follow_failover(
 ) -> NoReturn:
     """Read the failover data of every followed key every `interval` seconds, until cancelled.
 
+    A key whose data cannot be read, or whose value cannot be shown, is reported by the shared policy with the
+    key and read again in the next round; the other keys are read all the same.
+
     Args:
         local: Where the failover data is read.
         followed: The followed keys, read anew each round.
         local_key: The key that the local copies of a followed key are kept under.
         interval: Seconds between rounds.
-        action: What a round does, for the log, completing "Could not ...".
+        action: What reading one key does, for the log, completing "Could not ...".
     """
     while True:
         await anyio.sleep(interval)
-        try:
-            for key, each in list(followed.items()):
+        recovered = True
+        for key, each in list(followed.items()):
+            try:
                 each.failover = await local.failover(local_key(key))
                 each.publish()
-        except Exception as exc:
-            report_failure(exc, action, interval)
-        else:
+            except Exception as exc:
+                recovered = False
+                report_failure(exc, f"{action} for {key!r}", interval)
+        if recovered:
             report_recovery()
 
 

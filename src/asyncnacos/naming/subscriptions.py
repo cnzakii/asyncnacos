@@ -206,13 +206,15 @@ class Subscriptions:
     """The followed services of a client.
 
     Subscriptions of one service share one subscription on the server, whatever clusters they select, which the
-    first of them makes and the last ends, and which is made again on each new session, one service at a time,
-    so that one the server refuses keeps no other from it. Its value comes from the subscription response and
-    the pushes of the server; a value that the server stamped older than the one held is dropped, except the
-    first value of each session, since two servers may not agree on the time. The failover data of every followed
-    service is read again every `failover_interval` seconds and wins over the server while it exists; once it is
-    deleted, the subscriptions go back to the server value, or keep the failover value until the server has sent
-    one. When the server cannot be reached on subscribing, the snapshot stands in until it can.
+    first of them makes and the last ends, and which is made again on each new session and every `RESYNC`
+    seconds, one service at a time, so that one the server refuses keeps no other from it; see Reconciler. A
+    server that still holds the subscription only answers with the value again. The value comes from the
+    subscription response and the pushes of the server; a value that the server stamped older than the one held
+    is dropped, except the first value of each session, since two servers may not agree on the time. The
+    failover data of every followed service is read again every `failover_interval` seconds and wins over the
+    server while it exists; once it is deleted, the subscriptions go back to the server value, or keep the
+    failover value until the server has sent one. When the server cannot be reached on subscribing, the snapshot
+    stands in until it can.
     """
 
     def __init__(
@@ -243,7 +245,6 @@ class Subscriptions:
             _Subscribing(rpc, local, namespace=namespace),
             action="subscribe to the followed services",
             backoff=backoff,
-            resync=None,
             timeout=timeout,
         )
 

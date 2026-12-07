@@ -23,7 +23,10 @@ V = TypeVar("V")
 
 
 class EntryFailed(Exception):
-    """Raised by `EntryLifecycle.sync` for an entry that a session cannot hold, after telling its users why."""
+    """Raised by `EntryLifecycle.sync` alone: the session cannot hold the entry, whose users it told why.
+
+    It ends the entry, where any other exception of a sync has the entry retried.
+    """
 
 
 class EntryLifecycle(Protocol[K_contra, V]):
@@ -67,10 +70,10 @@ class SharedEntries(Mapping[K, V]):
     later joins wait for that opening and share its outcome, so a failed opening fails all of them and the next
     join starts afresh. The last user that leaves normally closes the entry on the server within the timeout; a
     user that leaves by an exception or a cancellation leaves the release to the reconciler, which also takes
-    over a close that failed or timed out. The reconciler replays every entry on each new session and resyncs
-    them periodically through `EntryLifecycle.sync`. An entry that a sync fails with EntryFailed ends: it leaves
-    the mapping, the session releases it, the next join of its key opens a new entry, and its users leave it
-    without effect. Opening, closing and syncing a key exclude one another.
+    over a close that failed or timed out. The reconciler replays every entry on each new session and syncs it
+    again every `RESYNC` seconds through `EntryLifecycle.sync`; see Reconciler. An entry that a sync fails with
+    EntryFailed ends: it leaves the mapping, the session releases it, the next join of its key opens a new
+    entry, and its users leave it without effect. Opening, closing and syncing a key exclude one another.
 
     The mapping holds the value of every key that has an entry, including one still opening.
     """
@@ -81,7 +84,6 @@ class SharedEntries(Mapping[K, V]):
         *,
         action: str,
         backoff: Backoff,
-        resync: float | None,
         timeout: float,
         check: Check[K, V] | None = None,
     ) -> None:
@@ -91,16 +93,15 @@ class SharedEntries(Mapping[K, V]):
             lifecycle: Creates the values and holds them on the server.
             action: What a sync does, for the log, completing "Could not ...".
             backoff: The delays between failed syncs.
-            resync: Seconds between syncs of every entry, or None for none.
             timeout: Seconds that the last normal leave waits for the close.
-            check: Checks each batch of keys to sync at once first; see Reconciler.
+            check: Checks the keys that are due together first; see Reconciler.
         """
         self._lifecycle = lifecycle
         self._timeout = timeout
         self._values: dict[K, V] = {}
         self._entries: dict[K, _Entry[V]] = {}
         self._reconciler = Reconciler(
-            self._sync, self._values, action=action, backoff=backoff, resync=resync, check=check
+            self._sync, self._values, action=action, backoff=backoff, refresh=True, check=check
         )
 
     @asynccontextmanager
@@ -163,7 +164,7 @@ class SharedEntries(Mapping[K, V]):
         self._values[key] = entry.value
         opened = False
         try:
-            async with self._reconciler.locked(key):
+            async with self._reconciler.changing(key):
                 await self._lifecycle.open(key, entry.value)
             opened = True
         except Exception as exc:
@@ -173,7 +174,6 @@ class SharedEntries(Mapping[K, V]):
             entry.opened.set()
             if not opened:
                 self._remove(key)
-                self._reconciler.mark(key)
         return entry
 
     async def _sync(self, session: Session, key: K, value: V | None) -> None:
@@ -198,14 +198,9 @@ class SharedEntries(Mapping[K, V]):
         del self._values[key]
 
     async def _close(self, key: K, value: V) -> None:
-        closed = False
         try:
             with anyio.move_on_after(self._timeout):
-                async with self._reconciler.locked(key):
+                async with self._reconciler.changing(key):
                     await self._lifecycle.close(key, value)
-                closed = True
         except NacosError as exc:
             _logger.warning("Could not release %r on the server; retrying in the background: %s", key, exc.message)
-        finally:
-            if not closed:
-                self._reconciler.mark(key)

@@ -78,25 +78,47 @@ def test_failover_data_that_show_failed_on_is_shown_at_the_next_publish() -> Non
     assert followed.values.value == "LOCAL"
 
 
-class _FailingOnce(MemoryStorage):
+class _Unreadable(MemoryStorage):
+    """A storage that cannot read the failover data of the keys in `unreadable`."""
+
     def __init__(self) -> None:
         super().__init__()
-        self.failures = 1
+        self.unreadable: set[StorageKey] = set()
 
     async def load_failover(self, key: StorageKey) -> bytes | None:
-        if self.failures:
-            self.failures -= 1
+        if key in self.unreadable:
             raise OSError("the disk is busy")
         return await super().load_failover(key)
 
 
-async def test_a_round_that_fails_is_logged_once_and_the_next_round_reads_again(
-    caplog: pytest.LogCaptureFixture,
+def _key(name: str) -> StorageKey:
+    return StorageKey(module="config", namespace="", group="g", name=name)
+
+
+async def _read(followed: Followed[str | None], expected: str) -> None:
+    async with aclosing(aiter(followed.values)) as values:
+        async for value in values:
+            if value == expected:
+                return
+
+
+@pytest.mark.parametrize("failing", ["read", "show"])
+async def test_a_key_that_keeps_failing_is_reported_by_name_and_keeps_no_other_key_from_its_failover_data(
+    failing: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    storage = _FailingOnce()
-    key = StorageKey(module="config", namespace="", group="g", name="d")
-    storage.failover[key] = b"local"
-    followed = {"d": Followed[str | None](None)}
+    storage = _Unreadable()
+    storage.failover = {_key("a"): b"local a", _key("b"): b"local b"}
+    broken = True
+
+    def show(value: str | None) -> str | None:
+        if broken and failing == "show":
+            raise OSError("the disk is busy")
+        return value
+
+    # The failing key comes first, so a round that stopped at it would never reach the other.
+    followed = {"a": Followed[str | None](None, show), "b": Followed[str | None](None)}
+    if failing == "read":
+        storage.unreadable.add(_key("a"))
 
     with anyio.fail_after(5), caplog.at_level(logging.INFO, "asyncnacos"):
         async with (
@@ -104,15 +126,20 @@ async def test_a_round_that_fails_is_logged_once_and_the_next_round_reads_again(
             anyio.create_task_group() as task_group,
         ):
             task_group.start_soon(
-                partial(follow_failover, local, followed, lambda name: key, interval=0.01, action="read the data")
+                partial(follow_failover, local, followed, _key, interval=0.01, action="read the data")
             )
-            async with aclosing(aiter(followed["d"].values)) as values:
-                async for value in values:
-                    if value == "local":
-                        break
+            await _read(followed["b"], "local b")
+            # The key keeps failing in the rounds that follow, which still reach the other key.
+            storage.failover[_key("b")] = b"edited b"
+            await _read(followed["b"], "edited b")
+            while_failing = followed["a"].values.value
+            broken = False
+            storage.unreadable.clear()
+            await _read(followed["a"], "local a")
             task_group.cancel_scope.cancel()
 
+    assert while_failing is None
     assert [(record.levelname, record.getMessage()) for record in caplog.records] == [
-        ("WARNING", "Could not read the data; retrying in 0.0 s: the disk is busy"),
-        ("INFO", "Recovered from the failures to read the data"),
+        ("WARNING", "Could not read the data for 'a'; retrying in 0.0 s: the disk is busy"),
+        ("INFO", "Recovered from the failures to read the data for 'a'"),
     ]

@@ -228,11 +228,11 @@ class FuzzyWatches(Generic[K, E]):
     """The fuzzy watches of one service of a client.
 
     Watches of one pattern share one watch on the server, which the first of them starts and the last ends, and
-    which is watched again on each new session. The server sends the keys that match, then each key that starts
-    or stops matching; the keys it sent are sent back when watching again, so that it reports only the
-    difference. A session whose server cannot keep the watches ends them with UnsupportedError, and one whose
-    server refuses a watch again for too many patterns or keys ends it with that ServerError; a watch of the
-    pattern that starts afterwards watches afresh, whatever became of the ended ones.
+    which is watched again on each new session and every `RESYNC` seconds; see Reconciler. The server sends the
+    keys that match, then each key that starts or stops matching; the keys it sent are sent back when watching
+    again, so that it reports only the difference. A session whose server cannot keep the watches ends them with
+    UnsupportedError, and one whose server refuses a watch again for too many patterns or keys ends it with that
+    ServerError; a watch of the pattern that starts afterwards watches afresh, whatever became of the ended ones.
     """
 
     def __init__(
@@ -244,7 +244,6 @@ class FuzzyWatches(Generic[K, E]):
         action: str,
         backoff: Backoff,
         timeout: float,
-        resync: float = 180.0,
     ) -> None:
         """Prepare to watch; nothing is sent until a watch starts.
 
@@ -255,13 +254,10 @@ class FuzzyWatches(Generic[K, E]):
             action: What watching again does, for the log, completing "Could not ...".
             backoff: The delays between failed watches.
             timeout: Seconds that the end of the last watch of a pattern waits for the server to cancel it.
-            resync: Seconds between renewals of every watched pattern.
         """
         self._dialect = dialect
         self._namespace = namespace
-        self._shared = SharedEntries(
-            _Patterns(rpc, dialect), action=action, backoff=backoff, resync=resync, timeout=timeout
-        )
+        self._shared = SharedEntries(_Patterns(rpc, dialect), action=action, backoff=backoff, timeout=timeout)
 
     @asynccontextmanager
     async def watch_pattern(self, group: str, name: str) -> AsyncGenerator[AsyncIterator[E]]:
