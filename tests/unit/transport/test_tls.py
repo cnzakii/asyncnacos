@@ -63,3 +63,12 @@ def test_repr_shows_no_key_material(pem: Path) -> None:
     secret = (pem / "key.pem").read_text().splitlines()[1]
 
     assert secret not in repr(TLS(cert=pem / "cert.pem", key=pem / "key.pem"))
+
+
+def test_a_ca_file_with_non_ascii_text_outside_its_certificates_loads(tmp_path: Path) -> None:
+    ca = tmp_path / "ca.pem"
+    ca.write_bytes("# Zertifizierungsstelle für Prüfung\n".encode() + (_DATA / "tls_client.pem").read_bytes())
+
+    tls = TLS(ca=ca)
+
+    assert [cert["subject"] for cert in tls.ssl_context.get_ca_certs()] == [((("commonName", "asyncnacos-test"),),)]

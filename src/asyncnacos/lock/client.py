@@ -54,7 +54,7 @@ class _Wanted(msgspec.Struct, frozen=True, kw_only=True):
     timeout: Annotated[float, msgspec.Meta(gt=0)] | None = None
 
 
-class _State(enum.Enum):
+class _AcquisitionState(enum.Enum):
     """Where an acquisition stands, by what the server may hold for its owner; see `Acquisition` for the moves."""
 
     # The server holds nothing for the owner, which asks for the lock or, when it waits, for a place in the queue.
@@ -88,9 +88,11 @@ class Acquisition:
       acquisition goes on as JOINING with a new owner, since the server would queue an owner that already holds
       the lock behind itself. The new owner asks only once the server did what undoes the old one, or keeps
       nothing of it anyway, so an acquisition never has more on its way than its request, or the two that undo
-      one owner. UnavailableError raised as itself, a refused permission and a server without the locks of Nacos
-      3.3 changed nothing: the state is the one before; the first waits for the next session, the others reach
-      the caller. Any other error leaves it ASKED and reaches the caller.
+      one owner. UnavailableError raised as itself and a refused permission changed nothing: the state is the one
+      before; the first waits for the next session, the other reaches the caller. A server without the locks of
+      Nacos 3.3 also reaches the caller as it is: Nacos 3.0 to 3.2 grant a lock without an owner and may have
+      granted this one until its TTL, but a release there names no owner and could free the lock of another
+      client, so none is sent. Any other error leaves it ASKED and reaches the caller.
     - A session other than the one that the owner asked on makes it JOINING: the server dropped the queue of a
       session that ended.
 
@@ -119,7 +121,7 @@ class Acquisition:
         self._deadline = None if wait else anyio.current_time() + locks._timeout
         self._until = min(until, self._deadline or math.inf)
         self._owner = uuid.uuid4().hex
-        self._state = _State.JOINING
+        self._state = _AcquisitionState.JOINING
         # The session that the owner last asked on, when on the clock of AnyIO, and what wakes its wait.
         self._holdings: Holdings | None = None
         self._sent = 0.0
@@ -140,16 +142,16 @@ class Acquisition:
         failure: UnavailableError | None = None
         try:
             while True:
-                holdings = await locks._session(self._deadline, failure)
+                holdings = await locks._current_holdings(self._deadline, failure)
                 if holdings is not self._holdings:
-                    self._state = _State.JOINING
+                    self._state = _AcquisitionState.JOINING
                 try:
                     await self._ask(holdings)
                 except UnavailableError as exc:
                     failure = exc
-                    undos = self._leave()
+                    undos = self._drop_owner()
                     self._owner = uuid.uuid4().hex
-                    self._state = _State.JOINING
+                    self._state = _AcquisitionState.JOINING
                     # A caller cancelled meanwhile, as by its timeout or the end of the client, asks no more.
                     await anyio.lowlevel.checkpoint_if_cancelled()
                     report_failure(exc, f"acquire lock {self._key}, which a new owner asks for")
@@ -163,18 +165,18 @@ class Acquisition:
                     continue
                 failure = None
                 report_recovery()
-                if self._state is _State.GRANTED:
+                if self._state is _AcquisitionState.GRANTED:
                     return Lease(locks._rpc, self._instance, sent=self._sent, holdings=holdings)
-                if self._state is _State.REFUSED:
+                if self._state is _AcquisitionState.REFUSED:
                     return None
-                if self._state is _State.WAITING:
+                if self._state is _AcquisitionState.WAITING:
                     with anyio.move_on_after(locks._poll):
                         await self._woken.wait()
                     # The end of the session wakes the wait as well, and the next session then makes it JOINING.
                     if self._woken.is_set():
-                        self._state = _State.HEAD
+                        self._state = _AcquisitionState.HEAD
         finally:
-            self._leave()
+            self._drop_owner()
 
     @property
     def _instance(self) -> LockInstance:
@@ -193,13 +195,13 @@ class Acquisition:
         instance = msgspec.structs.replace(
             self._instance,
             wait_time=-1 if self._wait_time is None else round(self._wait_time * 1000),
-            waiter_retry=before is _State.HEAD,
+            waiter_retry=before is _AcquisitionState.HEAD,
         )
         # A notification that arrives from here on wakes the wait that may follow the answer.
         self._woken = holdings.waiters[self._owner] = anyio.Event()
         self._holdings = holdings
         self._sent = anyio.current_time()
-        self._state = _State.ASKED
+        self._state = _AcquisitionState.ASKED
         try:
             # An answer may grant the lock to a caller cancelled meanwhile, which must then release it; only the
             # time that the caller gave the acquisition cuts the request short, leaving its outcome unknown.
@@ -217,17 +219,17 @@ class Acquisition:
             self._state = before
             raise UnavailableError(f"The session that asked for lock {self._key} ended")
         if result.success:
-            self._state = _State.GRANTED
+            self._state = _AcquisitionState.GRANTED
         elif self._wait_time is None:
-            self._state = _State.REFUSED
-        elif before is _State.HEAD and result.wait_position < 0:
-            self._state = _State.JOINING
-        elif before is not _State.HEAD and result.wait_position == 0:
-            self._state = _State.HEAD
+            self._state = _AcquisitionState.REFUSED
+        elif before is _AcquisitionState.HEAD and result.wait_position < 0:
+            self._state = _AcquisitionState.JOINING
+        elif before is not _AcquisitionState.HEAD and result.wait_position == 0:
+            self._state = _AcquisitionState.HEAD
         else:
-            self._state = _State.WAITING
+            self._state = _AcquisitionState.WAITING
 
-    def _leave(self) -> list[Undo]:
+    def _drop_owner(self) -> list[Undo]:
         """Leave the owner: have its session undo what the state says the server may hold for it, and return that."""
         holdings = self._holdings
         if holdings is None:
@@ -235,9 +237,12 @@ class Acquisition:
 
         holdings.waiters.pop(self._owner, None)
         undos: list[Undo] = []
-        if self._state is _State.ASKED:
+        if self._state is _AcquisitionState.ASKED:
             undos.append(holdings.undo(self._instance, LockOperation.RELEASE, self._sent + self._ttl))
-        if self._state in (_State.ASKED, _State.WAITING, _State.HEAD) and self._wait_time is not None:
+        if (
+            self._state in (_AcquisitionState.ASKED, _AcquisitionState.WAITING, _AcquisitionState.HEAD)
+            and self._wait_time is not None
+        ):
             undos.append(holdings.undo(self._instance, LockOperation.CANCEL_WAIT, self._sent + self._wait_time))
         return undos
 
@@ -378,7 +383,7 @@ class Locks:
                 async for lease, renew in leases:
                     task_group.start_soon(lease._keep, self._renew_every, self._backoff, renew)
 
-    async def _session(self, deadline: float | None, failure: UnavailableError | None = None) -> Holdings:
+    async def _current_holdings(self, deadline: float | None, failure: UnavailableError | None = None) -> Holdings:
         """Return the holdings of the current session, waiting for one until `deadline`, else for the timeout.
 
         Raises:
@@ -461,11 +466,9 @@ class LockClient:
         async with AsyncExitStack() as stack:
             stack.enter_context(self._entry)
             stack.callback(setattr, self, "_open", None)
-            remote = await stack.enter_async_context(open_remote("lock", settings, handle=self._handle))
-            locks = await stack.enter_async_context(
-                Locks(remote.rpc, timeout=settings.timeout, backoff=settings.backoff)
-            )
-            self._open = _Open(remote.rpc, locks)
+            rpc = await stack.enter_async_context(open_remote("lock", settings, handle=self._handle))
+            locks = await stack.enter_async_context(Locks(rpc, timeout=settings.timeout, backoff=settings.backoff))
+            self._open = _Open(rpc, locks)
             self._stack = stack.pop_all()
         return self
 

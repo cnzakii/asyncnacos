@@ -93,8 +93,8 @@ async def test_the_login_gets_the_transport_and_the_servers_and_signs_the_grpc_r
     http = FakeHttp(lambda call: reply())
 
     with anyio.fail_after(5):
-        async with open_remote("config", _settings(servers, auth, http), handle=unanswered) as remote:
-            await remote.rpc.request(HealthCheckRequest(), resource=_RESOURCE)
+        async with open_remote("config", _settings(servers, auth, http), handle=unanswered) as rpc:
+            await rpc.request(HealthCheckRequest(), resource=_RESOURCE)
         still_open = servers.open
 
     assert auth.given == (http, [nacos.address])
@@ -135,9 +135,9 @@ async def test_a_server_source_that_raises_is_logged_and_the_last_list_is_kept(
     with anyio.fail_after(5):
         async with open_remote(
             "config", _settings(servers, _Auth(), FakeHttp(lambda call: reply())), handle=unanswered
-        ) as remote:
+        ) as rpc:
             await wait_all_tasks_blocked()
-            response = await remote.rpc.request(HealthCheckRequest(), resource=_RESOURCE)
+            response = await rpc.request(HealthCheckRequest(), resource=_RESOURCE)
 
     assert response == HealthCheckResponse()
     assert "Could not follow the server list; keeping the last one" in caplog.messages
@@ -162,9 +162,9 @@ async def test_the_connection_follows_the_server_list_and_keeps_the_last_one_onc
         with anyio.fail_after(5):
             async with open_remote(
                 "config", _settings(servers, _Auth(), FakeHttp(lambda call: reply())), handle=unanswered
-            ) as remote:
+            ) as rpc:
                 await second.connected()
-                response = await remote.rpc.request(HealthCheckRequest(), resource=_RESOURCE)
+                response = await rpc.request(HealthCheckRequest(), resource=_RESOURCE)
 
     assert response == HealthCheckResponse()
 

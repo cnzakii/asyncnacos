@@ -34,7 +34,6 @@ from asyncnacos.utils.background import background
 from ..address import Address
 from ..rpc import PushHandler
 from ..tls import TLS
-from .tls import channel_credentials, channel_options
 
 __all__ = ["Connection", "ConnectionSettings", "open_connection"]
 
@@ -263,7 +262,11 @@ async def open_connection(
     channel = _channel(target, settings.tls)
     connection: Connection | None = None
     try:
-        client_ip = await anyio.to_thread.run_sync(_local_ip, target)
+        # A resolver that hangs must not outlast the timeout, nor a cancellation such as the client closing.
+        with anyio.move_on_after(settings.timeout) as resolving:
+            client_ip = await anyio.to_thread.run_sync(_local_ip, target, abandon_on_cancel=True)
+        if resolving.cancelled_caught:
+            raise UnavailableError(f"{target.host} did not resolve within {settings.timeout} s")
         response = await _call(
             channel.unary_unary(_REQUEST_METHOD), address, ServerCheckRequest(), {}, settings.timeout, client_ip
         )
@@ -307,9 +310,11 @@ def _local_ip(target: Address) -> str:
 def _channel(target: Address, tls: TLS | None) -> grpc.aio.Channel:
     if tls is None:
         return grpc.aio.insecure_channel(str(target), options=_CHANNEL_OPTIONS)
-    return grpc.aio.secure_channel(
-        str(target), channel_credentials(tls), options=_CHANNEL_OPTIONS + channel_options(tls)
+    credentials = grpc.ssl_channel_credentials(
+        root_certificates=tls.ca, private_key=tls.key, certificate_chain=tls.cert
     )
+    override = () if tls.server_name is None else (("grpc.ssl_target_name_override", tls.server_name),)
+    return grpc.aio.secure_channel(str(target), credentials, options=_CHANNEL_OPTIONS + override)
 
 
 async def _call(

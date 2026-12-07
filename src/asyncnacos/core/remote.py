@@ -1,4 +1,4 @@
-"""Remote, the way of a service client to the servers, open_remote, which opens it, and is_healthy."""
+"""open_remote, which opens the way of a service client to the servers, and is_healthy."""
 
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -16,24 +16,13 @@ from asyncnacos.utils.latest import Latest
 
 from .args import Settings
 
-__all__ = ["Remote", "is_healthy", "open_remote"]
-
-
-class Remote:
-    """The way of one service client to the servers, valid while its `open_remote` context is open.
-
-    Attributes:
-        rpc: The gRPC requests of the service module and their sessions.
-    """
-
-    def __init__(self, rpc: Rpc) -> None:
-        self.rpc = rpc
+__all__ = ["is_healthy", "open_remote"]
 
 
 @asynccontextmanager
 async def open_remote(
     module: Module, settings: Settings, *, handle: PushHandler, labels: Mapping[str, str] | None = None
-) -> AsyncGenerator[Remote]:
+) -> AsyncGenerator[Rpc]:
     """Open everything a service client needs to reach the servers, in order, and close it in reverse.
 
     The order is the server list, the authentication session with its HTTP transport, then the gRPC connection
@@ -47,7 +36,7 @@ async def open_remote(
         labels: Extra labels of the connection setup, such as `AppName`.
 
     Yields:
-        The way to the servers.
+        The gRPC requests of `module` and their sessions.
 
     Raises:
         UnavailableError: The server list could not be obtained, or no server was ready within the timeout.
@@ -91,7 +80,7 @@ async def open_remote(
                 labels=labels,
             )
         )
-        yield Remote(rpc)
+        yield rpc
 
 
 async def _follow(lists: AsyncIterator[Sequence[Address]], servers: Latest[Sequence[Address]]) -> None:

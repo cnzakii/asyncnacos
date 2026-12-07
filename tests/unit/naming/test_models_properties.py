@@ -34,8 +34,15 @@ _MILLIS = st.sampled_from(
 )
 
 
+_ASCII = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+
 def _is_name(text: str) -> bool:
-    return text != "" and all(char.isalnum() or char in _MARKS for char in text)
+    return text != "" and len(text) <= 128 and all(char in _ASCII or char in _MARKS for char in text)
+
+
+def _cjk(char: str) -> bool:
+    return "\u4e00" <= char <= "\u9fa5"
 
 
 def _is_pattern(text: str) -> bool:
@@ -89,7 +96,7 @@ def test_an_instance_is_valid_exactly_when_it_meets_every_documented_constraint(
         metadata, _HEART_BEAT[2], 30000
     )
     expected = (
-        (ip != "" and not any(char.isspace() for char in ip) and len(ip) <= 128)
+        (ip != "" and not any(char.isspace() or _cjk(char) for char in ip) and len(ip) <= 128)
         and 0 <= port <= 65535
         and 0 <= weight <= 10000
         and (cluster != "" and re.fullmatch("[0-9A-Za-z-]+", cluster) is not None and len(cluster) <= 64)
@@ -103,7 +110,7 @@ def test_an_instance_is_valid_exactly_when_it_meets_every_documented_constraint(
 def test_a_service_key_is_valid_exactly_when_the_server_would_take_it(service: str, group: str) -> None:
     service_ok = (
         service != ""
-        and not any(char.isspace() for char in service)
+        and not any(char.isspace() or _cjk(char) for char in service)
         and "@@" not in service
         and not service.startswith("@")
         and len(service) <= 512
@@ -119,7 +126,7 @@ def test_a_service_key_of_the_marks_of_the_server_is_checked_as_a_whole(service:
     )
 
 
-@given(service=st.text(alphabet=st.characters(categories=["L", "N"]), min_size=1, max_size=5))
+@given(service=st.text(alphabet=_ASCII, min_size=1, max_size=5))
 def test_the_group_of_a_key_is_the_default_group_unless_given(service: str) -> None:
     assert msgspec.convert({"service": service}, ServiceKey).group == DEFAULT_GROUP
 
@@ -129,7 +136,7 @@ def test_a_pattern_is_valid_exactly_when_it_is_a_name_with_stars_at_its_ends(ser
     core = service.removeprefix("*").removesuffix("*")
     service_ok = service == "*" or (
         core != ""
-        and not any(char.isspace() or char == "*" for char in core)
+        and not any(char.isspace() or char == "*" or _cjk(char) for char in core)
         and "@@" not in core
         and ">>" not in core
         and len(service) <= 512

@@ -22,10 +22,12 @@ def test_a_data_id_or_group_outside_letters_digits_and_four_marks_is_refused(dat
         msgspec.convert({"data_id": "d", "group": data_id}, ConfigKey)
 
 
-def test_letters_of_any_script_digits_and_the_marks_are_accepted() -> None:
-    key = msgspec.convert({"data_id": "应用-1_a.b:c"}, ConfigKey)
+def test_ascii_letters_digits_and_the_marks_are_accepted_and_other_letters_refused_as_by_the_server() -> None:
+    key = msgspec.convert({"data_id": "app-1_a.b:c"}, ConfigKey)
 
-    assert key == ConfigKey(data_id="应用-1_a.b:c", group="DEFAULT_GROUP")
+    assert key == ConfigKey(data_id="app-1_a.b:c", group="DEFAULT_GROUP")
+    with pytest.raises(msgspec.ValidationError, match=r"\$\.data_id"):
+        msgspec.convert({"data_id": "应用"}, ConfigKey)
 
 
 def test_blank_content_is_refused() -> None:

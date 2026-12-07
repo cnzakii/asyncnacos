@@ -18,7 +18,6 @@ __all__ = [
     "NamingFuzzyWatchRequest",
     "NamingFuzzyWatchResponse",
     "NamingFuzzyWatchSyncRequest",
-    "NamingFuzzyWatchSyncResponse",
     "NotifySubscriberRequest",
     "NotifySubscriberResponse",
     "PersistentInstanceRequest",
@@ -288,10 +287,6 @@ class NamingFuzzyWatchRequest(Request[NamingFuzzyWatchResponse], frozen=True):
     group_key_pattern: str | None = None
     received_group_keys: list[str] | None = None
     watch_type: str | None = None
-
-
-class NamingFuzzyWatchSyncResponse(Response, frozen=True):
-    """A response type the server defines; the client answers a NamingFuzzyWatchSyncRequest with another."""
 
 
 class NamingFuzzyWatchChangeNotifyResponse(Response, frozen=True):

@@ -164,6 +164,23 @@ async def test_a_push_never_waits_for_the_disk() -> None:
     assert (_ips(pushed), _ips(saving)) == (["10.0.0.1"], ["10.0.0.1"])
 
 
+async def test_a_value_that_differs_only_in_its_server_stamp_is_not_saved_again() -> None:
+    fake = FakeRpc()
+    FakeNamingServer(fake)
+    storage = MemoryStorage()
+    fake.connect()
+
+    with anyio.fail_after(5):
+        async with _subscriptions(fake, storage) as subscriptions, subscriptions.subscribe(_KEY, (), None) as infos:
+            await anext(infos)
+            # The server stamps every answer and push with its current time, as each resync gets.
+            for stamp in (2, 3, 4):
+                subscriptions.pushed(_push(_A, last_ref_time=stamp))
+                await wait_all_tasks_blocked()
+
+    assert [_ips(msgspec.json.decode(data, type=ServiceInfo)) for _, data in storage.saved] == [[], ["10.0.0.1"]]
+
+
 async def test_subscriptions_of_one_service_share_one_subscription_and_the_last_exit_unsubscribes() -> None:
     fake = FakeRpc()
     server = FakeNamingServer(fake)

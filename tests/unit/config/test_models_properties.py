@@ -17,17 +17,18 @@ _TEXTS = st.text(
     ),
     max_size=8,
 )
-_NAMES = st.text(alphabet=st.one_of(st.characters(categories=["L", "N"]), st.sampled_from(_MARKS)), min_size=1)
+_ASCII = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+_NAMES = st.text(alphabet=_ASCII + _MARKS, min_size=1, max_size=128)
 
 
-def _is_name(text: str) -> bool:
-    """A data id or group is not blank, of letters, digits and `_-.:` only."""
-    return text != "" and all(char.isalnum() or char in _MARKS for char in text)
+def _is_name(text: str, *, longest: int = 128) -> bool:
+    """A data id or group is not blank, of at most `longest` ASCII letters, digits and `_-.:` only."""
+    return text != "" and len(text) <= longest and all(char in _ASCII or char in _MARKS for char in text)
 
 
 def _is_pattern(text: str) -> bool:
     """A pattern is `*`, or a name with at most one `*` before it and one after it."""
-    return text == "*" or _is_name(text.removeprefix("*").removesuffix("*"))
+    return text == "*" or (len(text) <= 256 and _is_name(text.removeprefix("*").removesuffix("*"), longest=256))
 
 
 def _accepts(type_: type, **fields: object) -> bool:
@@ -40,7 +41,7 @@ def _accepts(type_: type, **fields: object) -> bool:
 
 @given(data_id=_TEXTS, group=_TEXTS)
 def test_a_key_is_valid_exactly_when_its_data_id_and_group_are_names(data_id: str, group: str) -> None:
-    assert _accepts(ConfigKey, data_id=data_id, group=group) is (_is_name(data_id) and _is_name(group))
+    assert _accepts(ConfigKey, data_id=data_id, group=group) is (_is_name(data_id, longest=256) and _is_name(group))
 
 
 @given(data_id=_NAMES, group=_NAMES)

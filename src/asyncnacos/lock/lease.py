@@ -135,7 +135,7 @@ class Holdings:
             woken.set()
 
 
-class _State(enum.Enum):
+class _LeaseState(enum.Enum):
     """Whether a lease is held; LOST is final, and RELEASED turns LOST only when the server answers its release
     that the client did not hold the lock any more."""
 
@@ -191,7 +191,7 @@ class Lease:
         self._holdings = holdings
         # The clock of the event loop, which `held` reads from any thread; that of asyncio is time.monotonic.
         self._clock = asyncio.get_running_loop().time
-        self._state = _State.HELD
+        self._state = _LeaseState.HELD
         self._reason = ""
         # What leaving HELD stops: the renewal, and for a loss the body of the block that holds the lease.
         self._renewal = anyio.CancelScope()
@@ -206,7 +206,7 @@ class Lease:
         notices the loss, as while a blocking call keeps its event loop from running. It says what the client
         knows, which is behind the server by up to the TTL when the connection is cut. Any thread may read it.
         """
-        return self._state is _State.HELD and self._clock() < self._expires
+        return self._state is _LeaseState.HELD and self._clock() < self._expires
 
     async def release(self) -> None:
         """Release the lock and stop renewing it; once released, calling again or leaving the block does nothing.
@@ -219,16 +219,16 @@ class Lease:
                 hold the lock any more, on this call and every later one; the server may have given the lock to
                 another owner.
         """
-        if self._state is _State.HELD and not self.held:
+        if self._state is _LeaseState.HELD and not self.held:
             # Its TTL ran out before its renewal could notice, as while a blocking call kept the event loop busy.
             self._expire()
-        if self._state is _State.LOST:
+        if self._state is _LeaseState.LOST:
             # A loss reaches the block as a cancellation of its body, which is no part of the reason.
             raise LockLostError(f"Lock {self.key} was lost: {self._reason}") from None
-        if self._state is _State.RELEASED:
+        if self._state is _LeaseState.RELEASED:
             return
 
-        self._leave(_State.RELEASED)
+        self._leave(_LeaseState.RELEASED)
         result: LockResult | None = None
         try:
             result = outcome(await operate(self._rpc, self._holdings.session, self._instance, LockOperation.RELEASE))
@@ -239,7 +239,7 @@ class Lease:
                 self._release_later()
         if result is not None and not result.success:
             detail = f": {result.error_message}" if result.error_message else ""
-            self._leave(_State.LOST, f"the server did not hold it for this client at its release{detail}")
+            self._leave(_LeaseState.LOST, f"the server did not hold it for this client at its release{detail}")
             raise LockLostError(f"Lock {self.key} was lost: {self._reason}")
 
     def __repr__(self) -> str:
@@ -294,7 +294,7 @@ class Lease:
 
     def _lose(self, reason: str) -> None:
         # Only a held lease is lost: one that left HELD has left its holdings and stopped its renewal.
-        self._leave(_State.LOST, reason)
+        self._leave(_LeaseState.LOST, reason)
         _logger.warning("Lost lock %s: %s", self.key, reason)
 
     def _expire(self) -> None:
@@ -304,17 +304,17 @@ class Lease:
 
     def _abandon(self, reason: str) -> None:
         """Give up a lease still held, which nobody will release, and have its session release the lock."""
-        if self._state is _State.HELD:
-            self._leave(_State.LOST, reason)
+        if self._state is _LeaseState.HELD:
+            self._leave(_LeaseState.LOST, reason)
             self._release_later()
 
-    def _leave(self, state: _State, reason: str = "") -> None:
+    def _leave(self, state: _LeaseState, reason: str = "") -> None:
         """Leave for `state`, the one transition of a lease; a loss also cancels the block that holds it."""
         self._state = state
         self._reason = reason
         self._renewal.cancel()
         self._holdings.leases.discard(self)
-        if state is _State.LOST:
+        if state is _LeaseState.LOST:
             self._guard.cancel()
 
     def _release_later(self) -> None:

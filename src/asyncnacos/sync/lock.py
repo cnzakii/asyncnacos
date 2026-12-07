@@ -93,117 +93,33 @@ class SyncLockClient:
     def lock(
         self, key: str, *, ttl: float = 30.0, renew: bool = True, timeout: float | None = None
     ) -> AbstractContextManager[SyncLease]:
-        """Hold a lock while the context is open, waiting while another owner holds it, for at most `timeout`.
+        """Hold a lock while the context is open; see `asyncnacos.lock.LockClient.lock`, with the same arguments.
 
-        The lock is acquired, renewed and released as `asyncnacos.lock.LockClient.lock` does. Losing the lease while
-        the block runs does not stop the body, which runs to its end; the block then raises LockLostError. The
-        server may have given the lock to another owner meanwhile, so check `SyncLease.held` before each side
-        effect that needs the lock, and data that two holders must never write needs an idempotent write or a
-        version check of its own; see `asyncnacos.lock.Lease` for the limits of any lock with a TTL. Needs Nacos
-        3.3 or later; see `asyncnacos.lock.LockClient.lock`.
-
-        Args:
-            key: The name of the lock, not empty.
-            ttl: Seconds that the server keeps the lock after the acquisition and after each renewal, at most
-                1800 and within the limit of the server; see `asyncnacos.lock.LockClient.lock`.
-            renew: Whether to renew the lease while the block runs. When false, the lease is lost once `ttl`
-                passes after the acquisition, if the block still runs.
-            timeout: The most seconds to wait for the lock, or None (the default) to wait for as long as it takes.
-
-        Raises:
-            ValueError: `key`, `ttl`, `renew` or `timeout` is invalid, on calling.
-            TimeoutError: On entering, the lock was not acquired within `timeout`; the client leaves the queue of
-                the server in the background.
-            UnsupportedError: On entering, the server has no locks, or not those of Nacos 3.3.
-            UnavailableError: On entering, no server was connected for the timeout of the client, or the client
-                closed while the acquisition waited.
-            AuthError: On entering, the server refused the permission.
-            ServerError: On entering, the server answered with another failure, which is not tried again.
-            LockLostError: On leaving, the lease was lost while the block ran; the message gives the reason. An
-                exception of the body propagates instead.
+        A blocking body cannot be cancelled: losing the lease does not stop it, and the block raises LockLostError
+        when it ends. Check `SyncLease.held` before each side effect that needs the lock.
         """
         return self._portal.enter(
             lambda: _held(self._portal, self._client.lock(key, ttl=ttl, renew=renew, timeout=timeout))
         )
 
     def try_lock(self, key: str, *, ttl: float = 30.0, renew: bool = True) -> AbstractContextManager[SyncLease | None]:
-        """Hold a lock while the context is open if no other owner holds it now, without waiting.
+        """Hold a lock if no other owner holds it now, else yield None; see `asyncnacos.lock.LockClient.try_lock`.
 
-        It yields None when another owner holds the lock or waits for it, as `asyncnacos.lock.LockClient.try_lock`
-        does; otherwise it holds the lock as `lock` does, with the same limits. Needs Nacos 3.3 or later; see
-        `asyncnacos.lock.LockClient.lock`.
-
-        Args:
-            key: The name of the lock, not empty.
-            ttl: Seconds that the server keeps the lock after the acquisition and after each renewal; see `lock`.
-            renew: Whether to renew the lease while the block runs; see `lock`.
-
-        Raises:
-            ValueError: `key`, `ttl` or `renew` is invalid, on calling.
-            UnsupportedError: On entering, the server has no locks, or not those of Nacos 3.3.
-            UnavailableError: On entering, no server answered within the timeout of the client, or the client
-                closed meanwhile.
-            AuthError: On entering, the server refused the permission.
-            ServerError: On entering, the server answered with another failure.
-            LockLostError: On leaving, the lease was lost while the block ran; see `lock`.
+        A lost lease stops no body, as with `lock`.
         """
         return self._portal.enter(lambda: _tried(self._portal, self._client.try_lock(key, ttl=ttl, renew=renew)))
 
     def acquire(self, key: str, *, ttl: float = 30.0, renew: bool = True, timeout: float | None = None) -> SyncLease:
-        """Return a lease of a lock, waiting while another owner holds it, for at most `timeout`.
+        """Return a lease of a lock, waiting for it; see `asyncnacos.lock.LockClient.acquire`, with the same arguments.
 
-        The lock is acquired and renewed as `asyncnacos.lock.LockClient.acquire` does, until `SyncLease.release`
-        releases it, it is lost, or the client closes. Losing the lease stops nothing: the loss is logged,
-        `SyncLease.held` turns false and `SyncLease.release` raises LockLostError. Check `held` before each side
-        effect that needs the lock, and release the lease in a `finally`.
-
-        Args:
-            key: The name of the lock, not empty.
-            ttl: Seconds that the server keeps the lock after the acquisition and after each renewal, at most
-                1800 and within the limit of the server; see `asyncnacos.lock.LockClient.lock`.
-            renew: Whether to renew the lease until it is released. When false, the lease is lost once `ttl`
-                passes after the acquisition.
-            timeout: The most seconds to wait for the lock, or None (the default) to wait for as long as it takes.
-
-        Returns:
-            The lease, held until it is released or lost.
-
-        Raises:
-            ValueError: `key`, `ttl`, `renew` or `timeout` is invalid.
-            TimeoutError: The lock was not acquired within `timeout`; the client leaves the queue of the server
-                in the background.
-            UnsupportedError: The server has no locks, or not those of Nacos 3.3.
-            UnavailableError: No server was connected for the timeout of the client, or the client closed while
-                the acquisition waited.
-            AuthError: The server refused the permission.
-            ServerError: The server answered with another failure.
+        Losing the lease stops nothing: check `SyncLease.held` before each side effect that needs the lock, and
+        release the lease in a `finally`.
         """
         lease = self._portal.call(self._client.acquire, key, ttl=ttl, renew=renew, timeout=timeout)
         return SyncLease(self._portal, lease)
 
     def try_acquire(self, key: str, *, ttl: float = 30.0, renew: bool = True) -> SyncLease | None:
-        """Return a lease of a lock if no other owner holds it now, without waiting, else None.
-
-        It returns None when another owner holds the lock or waits for it, as
-        `asyncnacos.lock.LockClient.try_acquire` does; otherwise the lease is renewed, lost and released as one
-        that `acquire` returns.
-
-        Args:
-            key: The name of the lock, not empty.
-            ttl: Seconds that the server keeps the lock after the acquisition and after each renewal; see `lock`.
-            renew: Whether to renew the lease until it is released; see `acquire`.
-
-        Returns:
-            The lease, held until it is released or lost, or None when the lock is not free.
-
-        Raises:
-            ValueError: `key`, `ttl` or `renew` is invalid.
-            UnsupportedError: The server has no locks, or not those of Nacos 3.3.
-            UnavailableError: No server answered within the timeout of the client, or the client closed
-                meanwhile.
-            AuthError: The server refused the permission.
-            ServerError: The server answered with another failure.
-        """
+        """Return a lease of a lock if it is free now, else None; see `asyncnacos.lock.LockClient.try_acquire`."""
         lease = self._portal.call(self._client.try_acquire, key, ttl=ttl, renew=renew)
         return None if lease is None else SyncLease(self._portal, lease)
 

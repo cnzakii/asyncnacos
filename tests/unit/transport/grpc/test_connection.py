@@ -1,4 +1,5 @@
 import gc
+import threading
 import weakref
 from collections.abc import Mapping
 from contextlib import AbstractAsyncContextManager
@@ -27,6 +28,7 @@ from asyncnacos.protocol.messages.connection import (
     ServerCheckRequest,
 )
 from asyncnacos.protocol.payload import encode_payload
+from asyncnacos.transport.grpc import connection as connection_module
 from asyncnacos.transport.grpc.connection import Connection, ConnectionSettings, open_connection
 from asyncnacos.transport.rpc import PushHandler
 from asyncnacos.transport.tls import TLS
@@ -122,6 +124,26 @@ async def test_wait_closed_returns_when_the_server_ends_the_stream(nacos: FakeNa
         async with _open(nacos) as connection:
             (await nacos.connected()).drop()
             await connection.wait_closed()
+
+
+async def test_a_resolver_that_hangs_fails_the_handshake_within_the_timeout(
+    nacos: FakeNacos, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    released = threading.Event()
+
+    def hang(target: object) -> str:
+        released.wait(10)
+        return "127.0.0.1"
+
+    monkeypatch.setattr(connection_module, "_local_ip", hang)
+    try:
+        with anyio.fail_after(5), pytest.raises(UnavailableError, match=r"did not resolve within 1\.0 s"):
+            async with _open(nacos):
+                raise AssertionError
+    finally:
+        released.set()
+
+    assert nacos.connections == ()
 
 
 async def test_a_refused_server_check_fails_the_handshake_and_leaves_no_task(nacos: FakeNacos) -> None:

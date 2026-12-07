@@ -189,7 +189,13 @@ class _Subscribing:
         response = await self._rpc.request(request, resource=_resource(self._namespace, key), session=session)
         if value is not None:
             held = value.apply(service_info(key, response.service_info))
-            self._local.remember(local_key(self._namespace, key), held)
+            self._local.remember(local_key(self._namespace, key), _unstamped(held))
+
+
+def _unstamped(info: ServiceInfo) -> ServiceInfo:
+    """Return `info` without the time the server stamped on it, which changes with every answer, so that a snapshot
+    is written only when the service changed, as the official client caches it."""
+    return msgspec.structs.replace(info, last_ref_time=0)
 
 
 class Subscriptions:
@@ -275,7 +281,7 @@ class Subscriptions:
             return
 
         held = subscribed.apply(service_info(key, request.service_info))
-        self._local.remember(local_key(self._namespace, key), held)
+        self._local.remember(local_key(self._namespace, key), _unstamped(held))
 
     async def serve(self, session: Session) -> None:
         """Subscribe to the followed services on `session` until cancelled."""

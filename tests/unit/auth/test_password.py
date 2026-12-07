@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Mapping
 from contextlib import AbstractAsyncContextManager
 from urllib.parse import urlsplit
@@ -16,6 +17,7 @@ from asyncnacos.protocol import Resource
 from asyncnacos.transport.address import Address
 from asyncnacos.transport.http import HttpResponse
 from asyncnacos.transport.rpc import Signer
+from asyncnacos.utils.failure import report_recovery
 
 pytestmark = pytest.mark.anyio
 
@@ -132,6 +134,20 @@ async def test_a_failing_server_is_skipped_for_the_next(failure: Route) -> None:
 
     assert [_target(call) for call in http.calls] == [("10.0.0.1", _V3), ("10.0.0.2", _V3)]
     assert headers == {"accessToken": "tok"}
+
+
+async def test_a_server_skipped_at_login_leaves_no_failure_for_the_recovery_of_the_caller_to_report(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    http = _server({("10.0.0.1", _V3): UnavailableError("down"), ("10.0.0.2", _V3): _token()})
+
+    with caplog.at_level(logging.INFO, "asyncnacos"):
+        async with _login(PasswordAuth("u", "p"), http, _A, _B):
+            # The task that logged in goes on to succeed at something else, as a lock acquisition does.
+            report_recovery()
+
+    assert [record.getMessage() for record in caplog.records if "ecover" in record.getMessage()] == []
+    assert "Could not log in to 10.0.0.1:8848; trying the next server: down" in caplog.messages
 
 
 async def test_an_answer_without_a_token_fails_entering() -> None:

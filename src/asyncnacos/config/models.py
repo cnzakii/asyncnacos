@@ -9,14 +9,18 @@ __all__ = ["DEFAULT_GROUP", "ConfigDraft", "ConfigItem", "ConfigKey", "ConfigKey
 DEFAULT_GROUP = "DEFAULT_GROUP"
 """The group of a configuration whose group is not given."""
 
-_NAME = r"\A[\w.:-]+\Z"
-_PATTERN = r"\A(?:\*|\*?[\w.:-]+\*?)\Z"
+# The rules of the server, alibaba/nacos@3.3.1:common/src/main/java/com/alibaba/nacos/common/paramcheck/ParamCheckRule.java:34-44
+_NAME = r"\A[A-Za-z0-9_.:-]+\Z"
+_PATTERN = r"\A(?:\*|\*?[A-Za-z0-9_.:-]+\*?)\Z"
 
-Name = Annotated[str, msgspec.Meta(pattern=_NAME)]
-"""A data id or a group: not blank, of letters, digits and `_-.:` only, as the Nacos client requires."""
+DataId = Annotated[str, msgspec.Meta(pattern=_NAME, max_length=256)]
+"""A data id: not blank, at most 256 ASCII letters, digits and `_-.:`, as the server requires."""
 
-NamePattern = Annotated[str, msgspec.Meta(pattern=_PATTERN)]
-"""A pattern of data ids or groups: a Name, `*`, or a Name with `*` before it, after it or both."""
+Group = Annotated[str, msgspec.Meta(pattern=_NAME, max_length=128)]
+"""A group: not blank, at most 128 ASCII letters, digits and `_-.:`, as the server requires."""
+
+NamePattern = Annotated[str, msgspec.Meta(pattern=_PATTERN, max_length=256)]
+"""A pattern of data ids or groups: `*`, or a data id with `*` before it, after it or both."""
 
 Content = Annotated[str, msgspec.Meta(pattern=r"\S")]
 """The content of a configuration, which is not blank."""
@@ -30,8 +34,8 @@ class ConfigKey(msgspec.Struct, frozen=True, kw_only=True, order=True):
         group: The group.
     """
 
-    data_id: Name
-    group: Name = DEFAULT_GROUP
+    data_id: DataId
+    group: Group = DEFAULT_GROUP
 
 
 class ConfigPattern(msgspec.Struct, frozen=True, kw_only=True):
@@ -84,8 +88,8 @@ class ConfigDraft(msgspec.Struct, frozen=True, kw_only=True):
         encrypted_data_key: The data key of encrypted content, or None.
     """
 
-    data_id: Name
-    group: Name = DEFAULT_GROUP
+    data_id: DataId
+    group: Group = DEFAULT_GROUP
     content: Content
     type: str | None = None
     encrypted_data_key: str | None = None

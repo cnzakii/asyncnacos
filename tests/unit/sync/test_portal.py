@@ -480,3 +480,34 @@ def test_ctrl_c_during_a_wait_without_a_cancellation_is_raised_when_the_wait_end
         wait()
 
     assert (waited, signal.getsignal(signal.SIGINT) is signal.default_int_handler) == (["after the signal"], True)
+
+
+def test_a_call_that_the_closing_client_cuts_in_another_thread_raises_runtime_error() -> None:
+    client = _Client()
+    started, cancelled = threading.Event(), threading.Event()
+
+    with ThreadPoolExecutor(1) as executor:
+        with Portal(client, name="Test") as portal:
+            call = executor.submit(portal.call, client.hang, started, cancelled)
+            assert started.wait(5)
+        with pytest.raises(RuntimeError, match=r"^Test closed$"):
+            call.result(timeout=5)
+
+    assert cancelled.is_set()
+
+
+@pytest.mark.usefixtures("python_sigint")
+def test_a_ctrl_c_handler_left_behind_by_an_interrupt_still_defers_the_next_wait() -> None:
+    # As after a Ctrl+C between restoring the handler and the end of the last wait.
+    signal.signal(signal.SIGINT, _WAITS._interrupt)
+    waited: list[str] = []
+
+    def wait() -> None:
+        with _WAITS.wait():
+            signal.raise_signal(signal.SIGINT)
+            waited.append("after the signal")
+
+    with pytest.raises(KeyboardInterrupt):
+        wait()
+
+    assert (waited, signal.getsignal(signal.SIGINT) is signal.default_int_handler) == (["after the signal"], True)

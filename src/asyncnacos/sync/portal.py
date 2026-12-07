@@ -68,8 +68,10 @@ class _Waits:
         Raises:
             KeyboardInterrupt: Ctrl+C was pressed while the outermost block waited.
         """
+        # A Ctrl+C between installing or restoring the handler and the list change leaves this handler in place.
+        handlers = (signal.default_int_handler, self._interrupt)
         if threading.current_thread() is not threading.main_thread() or (
-            not self._cancels and signal.getsignal(signal.SIGINT) is not signal.default_int_handler
+            not self._cancels and signal.getsignal(signal.SIGINT) not in handlers
         ):
             yield
             return
@@ -172,7 +174,11 @@ class _Bridge(AbstractContextManager[T], Generic[T]):
             # Closing the client ended the wait of the task before stopping the portal, which then refuses the call.
             with suppress(RuntimeError):
                 self._portal.call(self._left.set)
-            return _result(self._done)
+            try:
+                return _result(self._done)
+            except CancelledError:
+                # Closing the client stopped the portal while the context left; it left as a cancelled block does.
+                raise RuntimeError(f"{self._name} closed") from None
 
     async def step(self, values: AsyncIterator[Any]) -> Any:
         """Return the next value of `values`, an iterator that the context yielded, in the event loop.
@@ -289,7 +295,11 @@ class Portal:
             self._stack.__exit__(exc_type, exc, traceback)
 
     def call(self, func: Callable[P, Awaitable[T]], /, *args: P.args, **kwargs: P.kwargs) -> T:
-        """Run a coroutine function in the event loop and return its result."""
+        """Run a coroutine function in the event loop and return its result.
+
+        Raises:
+            RuntimeError: The client closed before the call ended.
+        """
         return self._submit(self._opened, partial(func, *args, **kwargs))
 
     def run(self, func: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T:
@@ -327,12 +337,14 @@ class Portal:
             raise RuntimeError(f"{self._name} works only inside its with block")
         return self._open
 
-    @staticmethod
-    def _submit(opened: _Open, func: Callable[[], Any]) -> Any:
+    def _submit(self, opened: _Open, func: Callable[[], Any]) -> Any:
         future = opened.portal.start_task_soon(func)
         try:
             with _WAITS.wait(opened.loop, future.cancel):
                 return _result(future)
+        except CancelledError:
+            # Closing the client stopped the portal, which cancelled the call; an interrupt raises instead.
+            raise RuntimeError(f"{self._name} closed") from None
         finally:
             # The caller was interrupted, as by KeyboardInterrupt; that cancels the call too.
             future.cancel()

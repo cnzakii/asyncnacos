@@ -162,31 +162,25 @@ class ConfigClient:
         async with AsyncExitStack() as stack:
             stack.enter_context(self._entry)
             stack.callback(setattr, self, "_open", None)
-            remote = await stack.enter_async_context(
-                open_remote("config", settings, handle=self._handle, labels=labels)
-            )
+            rpc = await stack.enter_async_context(open_remote("config", settings, handle=self._handle, labels=labels))
             local = await stack.enter_async_context(
                 LocalData[ConfigItem | None](settings.storage, type=ConfigItem | None, failover=failover_item)
             )
-            configs = Configs(
-                remote.rpc, local, namespace=settings.namespace, filters=self._filters, app_name=self._app_name
-            )
+            configs = Configs(rpc, local, namespace=settings.namespace, filters=self._filters, app_name=self._app_name)
             watches = Watches(
-                remote.rpc,
+                rpc,
                 local,
                 namespace=settings.namespace,
                 filters=self._filters,
                 backoff=settings.backoff,
                 timeout=settings.timeout,
             )
-            fuzzy = FuzzyWatches(
-                remote.rpc, namespace=settings.namespace, backoff=settings.backoff, timeout=settings.timeout
-            )
+            fuzzy = FuzzyWatches(rpc, namespace=settings.namespace, backoff=settings.backoff, timeout=settings.timeout)
             self._open = _Open(configs, watches, fuzzy)
             stack.callback(watches.close)
             stack.callback(fuzzy.close)
-            await stack.enter_async_context(background(each_session, remote.rpc, watches.serve))
-            await stack.enter_async_context(background(each_session, remote.rpc, fuzzy.serve))
+            await stack.enter_async_context(background(each_session, rpc, watches.serve))
+            await stack.enter_async_context(background(each_session, rpc, fuzzy.serve))
             await stack.enter_async_context(background(watches.follow_failover))
             self._stack = stack.pop_all()
         return self

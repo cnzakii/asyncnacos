@@ -129,23 +129,21 @@ class NamingClient:
         async with AsyncExitStack() as stack:
             stack.enter_context(self._entry)
             stack.callback(setattr, self, "_open", None)
-            remote = await stack.enter_async_context(open_remote("naming", settings, handle=self._handle))
+            rpc = await stack.enter_async_context(open_remote("naming", settings, handle=self._handle))
             local = await stack.enter_async_context(
                 LocalData[ServiceInfo](settings.storage, type=ServiceInfo, failover=failover_info)
             )
-            registrations = Registrations(
-                remote.rpc, namespace=namespace, backoff=settings.backoff, timeout=settings.timeout
-            )
+            registrations = Registrations(rpc, namespace=namespace, backoff=settings.backoff, timeout=settings.timeout)
             subscriptions = Subscriptions(
-                remote.rpc, local, namespace=namespace, backoff=settings.backoff, timeout=settings.timeout
+                rpc, local, namespace=namespace, backoff=settings.backoff, timeout=settings.timeout
             )
-            fuzzy = FuzzyWatches(remote.rpc, namespace=namespace, backoff=settings.backoff, timeout=settings.timeout)
-            self._open = _Open(remote.rpc, namespace, registrations, subscriptions, fuzzy)
+            fuzzy = FuzzyWatches(rpc, namespace=namespace, backoff=settings.backoff, timeout=settings.timeout)
+            self._open = _Open(rpc, namespace, registrations, subscriptions, fuzzy)
             stack.callback(subscriptions.close)
             stack.callback(fuzzy.close)
-            await stack.enter_async_context(background(each_session, remote.rpc, registrations.serve))
-            await stack.enter_async_context(background(each_session, remote.rpc, subscriptions.serve))
-            await stack.enter_async_context(background(each_session, remote.rpc, fuzzy.serve))
+            await stack.enter_async_context(background(each_session, rpc, registrations.serve))
+            await stack.enter_async_context(background(each_session, rpc, subscriptions.serve))
+            await stack.enter_async_context(background(each_session, rpc, fuzzy.serve))
             await stack.enter_async_context(background(subscriptions.follow_failover))
             self._stack = stack.pop_all()
         return self
