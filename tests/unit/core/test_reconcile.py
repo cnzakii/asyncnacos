@@ -340,15 +340,17 @@ async def test_a_released_key_whose_time_ran_out_is_forgotten_and_settled_with_a
 
     with caplog.at_level(logging.WARNING):
         async with _served(reconciler):
-            reconciler.mark("gone", "other", until=anyio.current_time() + 0.05)
+            # Time for several tries even on a coarse clock, as Windows has.
+            reconciler.mark("gone", "other", until=anyio.current_time() + 0.3)
             await reconciler.settled("gone")
+            await reconciler.settled("other")
             await wait_all_tasks_blocked()
             tried = len(sync.calls)
             await anyio.sleep(0.1)
 
     assert (len(sync.calls), reconciler.last("gone")) == (tried, None)
     # Each key is given up once, as its last failure says: without an answer, or refused.
-    assert [record.getMessage() for record in caplog.records if "retrying" not in record.getMessage()] == [
+    assert sorted(record.getMessage() for record in caplog.records if "retrying" not in record.getMessage()) == [
         "Could not release for 'other', which the server keeps refusing; giving up: refused",
         "Gave up trying to release for 'gone', which the server keeps no longer",
     ]
