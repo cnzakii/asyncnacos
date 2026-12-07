@@ -77,7 +77,7 @@ class Locks:
     """
 
     # The leases that no block holds, each with whether to renew it, on their way to the task that keeps them.
-    _kept: MemoryObjectSendStream[tuple[Lease, bool]]
+    _renewals: MemoryObjectSendStream[tuple[Lease, bool]]
 
     def __init__(
         self, rpc: Rpc, *, timeout: float, backoff: Backoff, renew_every: float = 10.0, poll: float = 5.0
@@ -103,9 +103,9 @@ class Locks:
 
     async def __aenter__(self) -> Self:
         await self._stack.enter_async_context(background(each_session, self._rpc, self._follow))
-        self._kept, leases = anyio.create_memory_object_stream[tuple[Lease, bool]](math.inf)
-        self._stack.enter_context(self._kept)
-        await self._stack.enter_async_context(background(self._keep_leases, leases))
+        self._renewals, leases = anyio.create_memory_object_stream[tuple[Lease, bool]](math.inf)
+        self._stack.enter_context(self._renewals)
+        await self._stack.enter_async_context(background(self._serve_renewals, leases))
         return self
 
     async def __aexit__(
@@ -142,12 +142,12 @@ class Locks:
 
     async def acquire(self, key: str, ttl: float, *, renew: bool = True, timeout: float | None = None) -> Lease:
         """Return a lease of a lock, waiting until it is free or `timeout` passes; see `LockClient.acquire`."""
-        return await self._keep(await self._wait(_instance(key, ttl), timeout), renew)
+        return await self._hand_over(await self._wait(_instance(key, ttl), timeout), renew)
 
     async def try_acquire(self, key: str, ttl: float, *, renew: bool = True) -> Lease | None:
         """Return a lease of a lock if it is free now; see `LockClient.try_acquire`."""
         lease = await self._try(_instance(key, ttl))
-        return None if lease is None else await self._keep(lease, renew)
+        return None if lease is None else await self._hand_over(lease, renew)
 
     def notified(self, owner: str) -> None:
         """Wake the waiting acquisition of `owner`, which the server says may now succeed."""
@@ -170,7 +170,7 @@ class Locks:
         if not (await self._rpc.abilities()).get(LOCK, False):
             raise UnsupportedError(UNSUPPORTED)
 
-    async def _keep(self, lease: Lease, renew: bool) -> Lease:
+    async def _hand_over(self, lease: Lease, renew: bool) -> Lease:
         """Have `lease` kept in the background until it is released or lost, and return it."""
         try:
             # The answer may have granted the lock to a caller cancelled meanwhile, who never gets the lease.
@@ -178,10 +178,10 @@ class Locks:
         except BaseException:
             lease._abandon("its acquisition was cancelled")
             raise
-        self._kept.send_nowait((lease, renew))
+        self._renewals.send_nowait((lease, renew))
         return lease
 
-    async def _keep_leases(self, leases: MemoryObjectReceiveStream[tuple[Lease, bool]]) -> None:
+    async def _serve_renewals(self, leases: MemoryObjectReceiveStream[tuple[Lease, bool]]) -> None:
         """Keep the leases that no block holds, each in a task of its own, until cancelled."""
         async with anyio.create_task_group() as task_group:
             with leases:

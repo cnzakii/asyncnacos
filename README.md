@@ -277,7 +277,6 @@ pattern, as for configuration.
 Locks need Nacos 3.3.
 
 ```python
-from asyncnacos import LockLostError
 from asyncnacos.lock import LockClient
 
 async with LockClient(servers=["127.0.0.1:8848"]) as locks:
