@@ -4,7 +4,7 @@ import pytest
 from support.nacos_server import NacosServer
 
 from asyncnacos.auth import PasswordAuth
-from asyncnacos.exceptions import UnsupportedError
+from asyncnacos.exceptions import ServerError, UnsupportedError
 from asyncnacos.naming import Instance
 from asyncnacos.sync import SyncConfigClient, SyncLockClient, SyncNamingClient
 
@@ -57,7 +57,7 @@ def test_naming_registers_lists_and_subscribes(
     )
 
 
-def test_lock_excludes_other_owners_on_nacos_3_3_and_is_unsupported_before(
+def test_lock_excludes_other_owners_on_nacos_3_3_and_fails_before(
     nacos_server: NacosServer, credentials: PasswordAuth | None, name: str
 ) -> None:
     def client() -> SyncLockClient:
@@ -65,16 +65,18 @@ def test_lock_excludes_other_owners_on_nacos_3_3_and_is_unsupported_before(
 
     with client() as first, client() as second:
         if nacos_server.release < (3, 3):
-            with pytest.raises(UnsupportedError, match=r"Nacos 3\.3"), first.lock(name):
+            # Nacos 2 has no locks; Nacos 3.0 to 3.2 lack the lock type of 3.3.
+            with pytest.raises(UnsupportedError if nacos_server.version == 2 else ServerError), first.lock(name):
                 pass
             return
-        with first.lock(name, timeout=10) as lease, second.try_lock(name) as refused:
-            held = lease.held
-        with second.try_lock(name) as granted:
-            pass
+        with first.lock(name, timeout=10) as lease:
+            held, refused = lease.held, second.try_acquire(name)
+        granted = second.try_acquire(name)
+        assert granted is not None
+        granted.release()
         acquired = first.acquire(name, timeout=10)
         kept = (acquired.held, second.try_acquire(name))
         acquired.release()
 
-    assert (lease.key, held, lease.held, refused, granted is not None) == (name, True, False, None, True)
+    assert (lease.key, held, lease.held, refused) == (name, True, False, None)
     assert (kept, acquired.held) == ((True, None), False)

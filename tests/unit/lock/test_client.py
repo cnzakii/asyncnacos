@@ -46,12 +46,12 @@ async def test_lock_acquires_with_an_owner_of_its_own_and_releases_on_normal_exi
                 pass
 
     first, _, second, _ = _owners(fake)
-    instance = LockInstance(key="k", expired_time=30000, lock_type="NACOS_LOCK", owner=first)
+    instance = LockInstance(key="k", expired_time=30000, lock_type="NON_REENTRANT", owner=first)
     assert fake.sent[:2] == [
         Sent(
             message=LockOperationRequest(
                 lock_instance=LockInstance(
-                    key="k", expired_time=30000, lock_type="NACOS_LOCK", owner=first, wait_time=180000
+                    key="k", expired_time=30000, lock_type="NON_REENTRANT", owner=first, wait_time=180000
                 ),
                 lock_operation_enum=_ACQUIRE,
             ),
@@ -66,34 +66,6 @@ async def test_lock_acquires_with_an_owner_of_its_own_and_releases_on_normal_exi
     ]
     assert (held, server.holders, _owners(fake)) == ({"k": first}, {}, [first, first, second, second])
     assert first != second
-
-
-async def test_try_lock_yields_none_without_waiting_while_another_owner_holds_the_lock() -> None:
-    fake, server = connected()
-    server.holders["k"] = "other"
-
-    with anyio.fail_after(5):
-        async with open_locks(fake) as locks, locks.try_lock("k", ttl=30.0) as lease:
-            pass
-
-    assert lease is None
-    assert [request.lock_instance for request in fake.sent_of(LockOperationRequest)] == [
-        LockInstance(key="k", expired_time=30000, lock_type="NACOS_LOCK", owner=_owners(fake)[0])
-    ]
-    assert (server.holders, server.queues) == ({"k": "other"}, {"k": []})
-
-
-async def test_try_lock_holds_a_free_lock_until_the_block_ends() -> None:
-    fake, server = connected()
-
-    with anyio.fail_after(5):
-        async with open_locks(fake) as locks:
-            async with locks.try_lock("k", ttl=30.0) as lease:
-                held = dict(server.holders)
-            released = dict(server.holders)
-
-    assert lease is not None
-    assert (lease.key, held, released, server.operations) == ("k", {"k": _owners(fake)[0]}, {}, [_ACQUIRE, _RELEASE])
 
 
 async def test_a_waiting_lock_acquires_as_soon_as_the_server_notifies_it() -> None:
@@ -241,22 +213,23 @@ async def test_closing_locks_makes_a_waiting_acquisition_raise_unavailable_at_on
     assert server.operations == [_ACQUIRE, _ACQUIRE]
 
 
-async def test_a_grant_answered_after_locks_closed_raises_unavailable_instead_of_entering_the_block() -> None:
+async def test_a_grant_answered_after_locks_closed_raises_unavailable_instead_of_returning_a_lease() -> None:
     fake, server = connected()
     server.acquiring = anyio.Event()
     errors: list[Exception] = []
 
-    async def try_lock(locks: Locks) -> None:
+    async def try_acquire(locks: Locks) -> None:
         try:
-            async with locks.try_lock("k", ttl=30.0):
-                raise AssertionError("entered the block of a closed client")
+            await locks.try_acquire("k", ttl=30.0)
         except UnavailableError as exc:
             errors.append(exc)
+        else:
+            raise AssertionError("took a lease from a closed client")
 
     with anyio.fail_after(5):
         async with fake.open(_unanswered) as rpc, anyio.create_task_group() as task_group:
             async with Locks(rpc, timeout=1.0, backoff=_FAST) as locks:
-                task_group.start_soon(try_lock, locks)
+                task_group.start_soon(try_acquire, locks)
                 await fake.requested(LockOperationRequest)
             # The session is still open, so the server grants the lock, which it frees when the connection closes.
             server.acquiring.set()
@@ -264,7 +237,7 @@ async def test_a_grant_answered_after_locks_closed_raises_unavailable_instead_of
     assert [str(error) for error in errors] == ["The client closed while waiting for lock k"]
 
 
-@pytest.mark.parametrize("entry", ["lock", "try_lock", "acquire", "try_acquire"])
+@pytest.mark.parametrize("entry", ["lock", "acquire", "try_acquire"])
 async def test_an_acquisition_after_locks_closed_raises_unavailable_without_sending(entry: str) -> None:
     fake, _ = connected()
 
@@ -506,7 +479,7 @@ async def test_a_poll_that_the_server_fails_raises_and_undoes_what_the_server_ma
     assert (_operations(fake), server.queues) == ([_ACQUIRE] * 3 + [_RELEASE, _CANCEL_WAIT], {"k": []})
 
 
-@pytest.mark.parametrize("entry", ["lock", "try_lock", "acquire", "try_acquire"])
+@pytest.mark.parametrize("entry", ["lock", "acquire", "try_acquire"])
 async def test_an_acquisition_that_the_server_fails_after_granting_it_raises_and_releases_the_lock(entry: str) -> None:
     fake, server = connected()
 
@@ -528,7 +501,7 @@ async def test_an_acquisition_that_the_server_fails_after_granting_it_raises_and
     assert (list(held), server.holders, server.strays, _operations(fake)[:2]) == (["k"], {}, [], [_ACQUIRE, _RELEASE])
 
 
-@pytest.mark.parametrize("entry", ["lock", "try_lock", "acquire", "try_acquire"])
+@pytest.mark.parametrize("entry", ["lock", "acquire", "try_acquire"])
 async def test_an_acquisition_without_an_answer_is_released_and_tried_again_as_a_new_owner_on_its_session(
     entry: str,
 ) -> None:
@@ -563,10 +536,7 @@ async def test_an_acquisition_without_an_answer_is_released_and_tried_again_as_a
     assert {item.session for item in fake.sent} == {"session-1"}
 
 
-@pytest.mark.parametrize("entry", ["try_lock", "try_acquire"])
-async def test_an_acquisition_without_a_wait_raises_unavailable_once_the_timeout_passed_while_sessions_end(
-    entry: str,
-) -> None:
+async def test_an_acquisition_without_a_wait_raises_unavailable_once_the_timeout_passed_while_sessions_end() -> None:
     fake, server = connected()
 
     async def end_the_session(request: LockOperationRequest) -> Response:
@@ -582,12 +552,12 @@ async def test_an_acquisition_without_a_wait_raises_unavailable_once_the_timeout
         ):
             # The server was there, so the error is that of the last request, which lost its session.
             with pytest.raises(UnansweredError, match=r"^LockOperationRequest lost its session session-\d+$"):
-                await _acquire(locks, entry)
+                await locks.try_acquire("k", ttl=30.0)
 
     assert len(fake.sent) > 1
 
 
-@pytest.mark.parametrize("entry", ["lock", "try_lock"])
+@pytest.mark.parametrize("entry", ["acquire", "try_acquire"])
 async def test_an_acquisition_whose_session_changes_before_the_answer_is_held_on_the_next_session(entry: str) -> None:
     fake = FakeRpc(timeout=1.0)
     server = FakeLockServer(fake)
@@ -611,10 +581,12 @@ async def test_an_acquisition_whose_session_changes_before_the_answer_is_held_on
     with anyio.fail_after(5):
         async with open_locks(fake) as locks, anyio.create_task_group() as task_group:
             task_group.start_soon(move)
-            async with getattr(locks, entry)("k", ttl=30.0) as lease:
-                # The end of the first session reaches the lock client meanwhile.
-                await wait_all_tasks_blocked()
-                held = dict(server.holders)
+            lease = await getattr(locks, entry)("k", ttl=30.0)
+            assert lease is not None
+            # The end of the first session reaches the lock client meanwhile.
+            await wait_all_tasks_blocked()
+            held = dict(server.holders)
+            await lease.release()
 
     assert lease is not None
     assert [(_operations(fake)[index], item.session) for index, item in enumerate(fake.sent)] == [
@@ -638,24 +610,22 @@ async def test_lock_raises_unsupported_on_a_server_without_locks() -> None:
                 async with locks.lock("k", ttl=30.0):
                     pass
             with pytest.raises(UnsupportedError, match=r"Nacos 3\.3"):
-                async with locks.try_lock("k", ttl=30.0):
-                    pass
+                await locks.try_acquire("k", ttl=30.0)
 
     assert fake.sent == []
 
 
-@pytest.mark.parametrize("entry", ["lock", "try_lock"])
+@pytest.mark.parametrize("entry", ["lock", "try_acquire"])
 async def test_an_acquisition_answered_without_a_lock_result_raises_unsupported(entry: str) -> None:
     fake = FakeRpc()
-    # Nacos 3.0 to 3.2 answer whether they granted the lock, and know no owner and no queue.
+    # An answer without a lock result, which no Nacos 3.3 server sends.
     fake.answer(LockOperationRequest, LockOperationResponse(result=True))
     fake.connect(abilities=ABILITIES)
 
     with anyio.fail_after(5):
         async with open_locks(fake) as locks:
             with pytest.raises(UnsupportedError, match=r"Nacos 3\.3"):
-                async with getattr(locks, entry)("k", ttl=30.0):
-                    pass
+                await _acquire(locks, entry)
             await wait_all_tasks_blocked()
 
     assert _operations(fake) == [_ACQUIRE]
@@ -726,6 +696,9 @@ async def test_try_acquire_returns_none_without_waiting_while_another_owner_hold
             lease = await locks.try_acquire("k", ttl=30.0)
 
     assert (lease, server.operations, server.queues) == (None, [_ACQUIRE], {"k": []})
+    assert [request.lock_instance for request in fake.sent_of(LockOperationRequest)] == [
+        LockInstance(key="k", expired_time=30000, lock_type="NON_REENTRANT", owner=_owners(fake)[0])
+    ]
 
 
 async def test_try_acquire_returns_a_lease_of_a_free_lock_that_release_releases() -> None:
@@ -800,12 +773,12 @@ async def test_the_entry_points_validate_their_arguments_before_sending(nacos: F
             with pytest.raises(ValueError, match=r"\$\.key"):
                 client.lock("")
             with pytest.raises(ValueError, match=r"\$\.ttl"):
-                client.try_lock("k", ttl=0)
+                await client.try_acquire("k", ttl=0)
             # The server keeps a lock for 1800 seconds at most, whatever TTL it is given.
             with pytest.raises(ValueError, match=r"\$\.ttl"):
                 client.lock("k", ttl=1800.5)
             with pytest.raises(ValueError, match=r"\$\.ttl"):
-                client.try_lock("k", ttl=math.inf)
+                await client.try_acquire("k", ttl=math.inf)
             with pytest.raises(ValueError, match=r"\$\.renew"):
                 client.lock("k", renew=_NOT_A_BOOL)
             with pytest.raises(ValueError, match=r"\$\.timeout"):
@@ -906,8 +879,6 @@ async def test_a_method_outside_the_block_raises_runtime_error(nacos: FakeNacos)
         async with client:
             pass
 
-    with pytest.raises(RuntimeError, match="inside its async with block"):
-        client.try_lock("k")
     with pytest.raises(RuntimeError, match="inside its async with block"):
         await client.acquire("k")
     with pytest.raises(RuntimeError, match="inside its async with block"):

@@ -41,7 +41,7 @@ compares them, but it releases nothing.
 
 
 class _Waiter:
-    """A caller that awaits the answer to a sync of a key, and the refusal it gets unless it waits through them."""
+    """A caller that awaits the answer to a sync of a key; unless patient, it gets a refusal as `error`."""
 
     __slots__ = ("done", "error", "patient")
 
@@ -149,7 +149,7 @@ class Reconciler(Generic[K, V]):
         self._check = check
         # Every key that is wanted, awaits a sync or may still be held by the session.
         self._keys: dict[K, _Key[V]] = {}
-        # What failed for want of an answer, as it was logged, until a sync succeeds.
+        # The actions logged as failing for want of an answer; the next sync that succeeds logs their recovery.
         self._down: set[str] = set()
         self._wake = anyio.Event()
         self._limit = anyio.Semaphore(_IN_FLIGHT)

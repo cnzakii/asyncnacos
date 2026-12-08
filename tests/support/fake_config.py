@@ -26,9 +26,9 @@ def md5(content: str) -> str:
 class FakeConfigServer:
     """Stored contents that a FakeRpc serves to queries and batch listens, as a Nacos server does.
 
-    A query of a missing key fails with error 300, and one of a key in `refusing` with its error. A listen answers with the keys whose md5 differs from the
-    one sent. While `listening` is not set, a batch listen waits for it after being recorded; it is set by
-    default.
+    A query of a missing key fails with error 300, and one of a key in `refusing` with its error. A listen answers
+    with the keys whose md5 differs from the one sent. While `listening` is not set, a batch listen waits for it
+    after being recorded; it is set by default.
 
     Attributes:
         contents: The content of each stored `(data_id, group)`.

@@ -158,8 +158,8 @@ class _Bridge(AbstractContextManager[T], Generic[T]):
             with _WAITS.wait(self._loop, self._interrupt):
                 return _result(self._entered)
         except BaseException:
-            # The caller was interrupted, as by KeyboardInterrupt, perhaps after the context was entered, as by an
-            # answer that nothing could cancel: no block will leave it, so it leaves as an interrupted block does.
+            # The caller was interrupted, as by KeyboardInterrupt, possibly after the context was entered by an answer
+            # that nothing could cancel. No block will leave it, so it leaves as an interrupted block does.
             if not self._entered.done() or self._entered.exception() is None:
                 with _WAITS.wait(self._loop, self._done.cancel), suppress(Exception):
                     self._portal.call(self._interrupt)

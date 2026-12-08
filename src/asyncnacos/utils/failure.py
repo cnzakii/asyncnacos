@@ -1,5 +1,5 @@
-"""report_failure and report_recovery, the one way background work reports the failures it retries or goes on
-without, and their end, and log_failure and log_recovery, the lines they log."""
+"""How background work logs its failures: report_failure and report_recovery track them per task, and log_failure
+and log_recovery write the log lines."""
 
 import logging
 from collections.abc import Iterable

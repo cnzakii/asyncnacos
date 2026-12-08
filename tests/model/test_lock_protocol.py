@@ -6,7 +6,7 @@ The model is written from the code, not imported from it: `Rules` follows the lo
 of `Reconciler` in `src/asyncnacos/core/reconcile.py` for what a session undoes, cited by the name of what it
 follows. A change of either side needs the same change here.
 
-Scope: one key; one acquisition per client process (`LockClient.lock` or `try_lock`), with the owners it asks as,
+Scope: one key; one acquisition per client process (`LockClient.lock` or `try_acquire`), with the owners it asks as,
 its lease, its renewals, its release and what its session undoes in the background; one connection per process at a
 time, reconnecting after a loss; the server's queue, notifications, expiry and connection cleanup. Time advances in
 integer ticks, scaled so that the request timeout, the session timeout, the poll and the backoff take 1 tick, the
@@ -52,13 +52,13 @@ NONE = -1
 class Config:
     """One configuration of the model."""
 
-    modes: tuple[str, ...] = ("lock", "lock")  # one acquisition per process: LockClient.lock or try_lock
+    modes: tuple[str, ...] = ("lock", "lock")  # one acquisition per process: LockClient.lock or try_acquire
     ttl: int = 3
     renew_every: int = 2  # `Lease._keep`: min(ttl / 3, renew_every), 10 s scaled
     poll: int = 1
     queued_polls: int = 3  # `_QUEUED_POLLS`
     request_timeout: int = 1
-    session_timeout: int = 1  # the timeout of the client, which is also all that a try_lock takes
+    session_timeout: int = 1  # the timeout of the client, which is also all that a try_acquire takes
     backoff: int = 0  # the first delays of Backoff, 0.1 s and up, are far below a tick
     lock_timeout: int | None = None  # LockClient.lock(timeout=...)
     horizon: int = 6
@@ -84,7 +84,7 @@ class Config:
 
 
 class Server(NamedTuple):
-    """The lock on the server, `AbstractAtomicLock.java` and `MutexAtomicLock.java`, and the connections it knows."""
+    """The lock on the server, `AbstractAtomicLock.java` and `NonReentrantAtomicLock.java`, and the connections it knows."""
 
     owner: int  # the owner holding it, or NONE
     owner_conn: int
@@ -96,7 +96,7 @@ class Server(NamedTuple):
 
 
 class Acquisition(NamedTuple):
-    """The task running `Acquisition.run` for `Locks.lock` or `Locks.try_lock`, then the lease and its block."""
+    """The task running `Acquisition.run` for `Locks.lock` or `Locks.try_acquire`, then the lease and its block."""
 
     pc: str  # session, ask, undo, wait, held, releasing, done
     # The owner it asks as, `Acquisition._owner`: the number of its process at first, plus the number of processes
@@ -116,7 +116,7 @@ class Acquisition(NamedTuple):
 class Process(NamedTuple):
     """One LockClient: its connection, what its `Holdings` undo and its acquisition."""
 
-    conn: int  # the session that `Locks._follow` serves, or NONE while reconnecting
+    conn: int  # the session that `Locks._serve_session` serves, or NONE while reconnecting
     closed: bool
     # What `Holdings.undo` gave the Reconciler of `Locks` to take back, sorted: (operation, owner, deadline, when the
     # request on its way times out).
@@ -240,10 +240,10 @@ class Rules:
         return s
 
     def acquire(self, s: State, owner: int, conn: int, kind: str) -> tuple[State, str]:
-        """acquireLock, LockOperationServiceImpl.java:212-247, with a MutexAtomicLock (NACOS_LOCK)."""
+        """acquireLock, LockOperationServiceImpl.java:212-247, with a NonReentrantAtomicLock (NON_REENTRANT)."""
         srv, now = s.server, s.now
         end = now + self._ttl()
-        waits = kind != "try"  # waitTime > 0 for lock(), -1 for try_lock()
+        waits = kind != "try"  # waitTime > 0 for lock(), -1 for try_acquire()
         if kind == "retry":
             # tryLockAsQueueHead, AbstractAtomicLock.java:216-241: only the head entry of this owner and connection
             # may take the lock, which pops it; a retry while the lock is held answers waiting(0) and renews nothing.
@@ -262,7 +262,7 @@ class Rules:
                 return s._replace(server=srv), "refused"
             srv, pos = self._add_waiter(srv, now, owner, conn)
             return s._replace(server=srv), f"wait{pos}"
-        # tryLock, AbstractAtomicLock.java:397-408, then MutexAtomicLock.doTryLock, :96-105: free or nothing, the
+        # tryLock, AbstractAtomicLock.java:397-408, then NonReentrantAtomicLock.doTryLock, :44-53: free or nothing, the
         # same owner included.
         srv = self._auto_expire(srv, now)
         if srv.owner == NONE:
@@ -376,7 +376,7 @@ class Client:
 
     def session(self, s: State, p: int) -> State:
         """The top of the loop of `Acquisition.run`, `Locks._session`: the current session, else UnavailableError
-        after the timeout, or at once when a try_lock has taken it all; a caller whose `timeout` passed is cancelled
+        after the timeout, or at once when a try_acquire has taken it all; a caller whose `timeout` passed is cancelled
         at this checkpoint."""
         lock, tmo = self.cfg.modes[p] == "lock", self.cfg.lock_timeout
         if lock and tmo is not None and s.now >= tmo:
@@ -580,7 +580,7 @@ class Client:
         s = self.set(s, p, woken=True)
         return self.wait(s, p) if a.pc == "wait" else s
 
-    # Connections, `each_session` and `Locks._follow`.
+    # Connections, `each_session` and `Locks._serve_session`.
 
     def disconnected(self, s: State, p: int) -> State:
         """The session closed on the client: requests on it fail at once, and `Holdings.end` loses its leases,
@@ -981,12 +981,12 @@ CASES: dict[str, tuple[Config, set[str]]] = {
     # what undoes them, which leaves the residual.
     "slow answers": (Config(horizon=7, drops=0, late=1), _RESIDUAL),
     "slow answers, none applied after its undoing": (Config(horizon=7, drops=0, late=1, stale_acquires=False), set()),
-    "try_lock, connection loss": (
+    "try_acquire, connection loss": (
         Config(modes=("lock", "try"), horizon=5, drops=1, late=0, raises=False),
         {"cut-off overlap", "grant after cleanup"},
     ),
-    "try_lock, slow answers": (Config(modes=("lock", "try"), horizon=6, drops=0, late=1), _RESIDUAL),
-    "try_lock, slow answers, none applied after its undoing": (
+    "try_acquire, slow answers": (Config(modes=("lock", "try"), horizon=6, drops=0, late=1), _RESIDUAL),
+    "try_acquire, slow answers, none applied after its undoing": (
         Config(modes=("lock", "try"), horizon=6, drops=0, late=1, stale_acquires=False),
         set(),
     ),

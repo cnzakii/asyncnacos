@@ -80,11 +80,12 @@ class FakeRpc:
 
     A request waits for a session within its timeout, as the real transport does, is recorded in `sent`, and is
     answered with the scripted answer of its type, or with a default instance of its response type. A response is
-    checked as the real transport checks it, so a scripted failure raises AuthError or ServerError. A request sent
-    on a given session raises UnansweredError, without waiting for its answer, as soon as that session ends, and
-    UnavailableError when the session had ended before; any other request is answered whatever happens to the
-    session it was sent on. A request that got no answer within its timeout raises UnansweredError. Pushes go to the handler given
-    to `open`.
+    checked as the real transport checks it, so a scripted failure raises AuthError or ServerError.
+
+    A request sent on a given session raises UnansweredError, without waiting for its answer, as soon as that
+    session ends, and UnavailableError when the session had ended before. Any other request is answered whatever
+    happens to the session it was sent on. A request that got no answer within its timeout raises UnansweredError.
+    Pushes go to the handler given to `open`.
 
     Attributes:
         sent: Every request answered, in order.

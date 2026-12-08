@@ -35,7 +35,7 @@ _ACQUIRE, _RELEASE, _RENEW, _CANCEL_WAIT = (
 )
 _OPERATIONS = st.sampled_from([_ACQUIRE, _RELEASE, _RENEW, _CANCEL_WAIT])
 _KEYS = st.sampled_from(["a", "b"])
-_BLOCKS = ("lock", "try_lock")
+_BLOCKS = ("lock",)
 # Times that the clock holds exactly, so that the machine can name when a deadline passes.
 _REQUEST = 0.25
 _TIMEOUT = 1.0
@@ -155,7 +155,7 @@ class LocksMachine(AsyncMachine):
     @precondition(lambda self: self.closed_at is None)
     @rule(
         target=attempts,
-        entry=st.sampled_from(["lock", "try_lock", "acquire", "try_acquire"]),
+        entry=st.sampled_from(["lock", "acquire", "try_acquire"]),
         key=_KEYS,
         ttl=_TTLS,
         renew=st.booleans(),
@@ -369,13 +369,9 @@ class LocksMachine(AsyncMachine):
                     attempt.lease = await self.locks.acquire(key, ttl, renew=renew, timeout=timeout)
                 elif attempt.entry == "try_acquire":
                     attempt.lease = await self.locks.try_acquire(key, ttl, renew=renew)
-                elif attempt.entry == "lock":
+                else:
                     async with self.locks.lock(key, ttl, renew=renew, timeout=timeout) as attempt.lease:
                         await self._body(attempt)
-                else:
-                    async with self.locks.try_lock(key, ttl, renew=renew) as attempt.lease:
-                        if attempt.lease is not None:
-                            await self._body(attempt)
         except _Left:
             pass
         except LockLostError:

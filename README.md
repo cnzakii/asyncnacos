@@ -20,20 +20,20 @@ with an async API and a blocking one.
 
 ## Features
 
-- **Pythonic API**: what you open is an `async with` block that cleans up when
-  it ends, and changes arrive through `async for`, where the official
+- **Pythonic API**: whatever you open is an `async with` block that cleans up
+  when it ends, and changes arrive through `async for`. The official
   [nacos-sdk-python](https://github.com/nacos-group/nacos-sdk-python) follows
-  the design of the Java client.
+  the design of the Java client instead.
 - **Configuration**: read, publish and remove configurations, with
   compare-and-swap publishing; watch one for changes, or watch which
   configurations match a pattern; encrypt content with filters.
 - **Service discovery**: register ephemeral or persistent instances; list
   instances and services; pick one healthy instance by weight; subscribe to
   changes, or watch which services match a pattern.
-- **Distributed locks**: wait for a lock or try it without waiting, for a
+- **Distributed locks**: wait for a lock or take it only if it is free, for a
   block or until you release it; the client renews the lock while you hold it.
 - **Failover**: after a reconnection the client restores its registrations,
-  subscriptions and watches; snapshots answer reads when no server does, and
+  subscriptions and watches. Snapshots answer reads when no server does, and
   failover files override what the server says.
 - **Blocking API**: the same clients for code that does not run an event loop.
 - **Typed**: typed exceptions, immutable models, and type hints for editors
@@ -94,18 +94,18 @@ block ends. The examples below run inside such a block.
 
 CI tests the newest release of Nacos 2.3, 2.5 and each 3.x line.
 
-¹ Before 3.3 the server cannot renew a lock or check its owner; asyncnacos
-raises `UnsupportedError` there.
+¹ Nacos 3.0 – 3.2 lack the lock type of 3.3 and refuse it with `ServerError`;
+Nacos 2 has no locks and raises `UnsupportedError`.
 ² Not supported: the AI APIs of Nacos still change from release to release.
 
 ## Connecting
 
 All clients take the same arguments to reach the servers, which
 `asyncnacos.ConnectionArgs` describes. `ConfigClient` and `NamingClient` also
-take `namespace` and `storage`, see `asyncnacos.ClientArgs`; `LockClient` takes
-neither, since the server names locks by their key alone, across namespaces.
-Creating a client only checks the arguments, and nothing connects until the
-client is entered.
+take `namespace` and `storage` (see `asyncnacos.ClientArgs`). `LockClient`
+takes neither, since the server names locks by their key alone, across
+namespaces. Creating a client only checks the arguments; nothing connects until
+the client is entered.
 
 ```python
 import os
@@ -122,16 +122,17 @@ config = ConfigClient(
 )
 ```
 
-- `servers` lists `host:port` addresses of the HTTP port; the client reaches
-  gRPC on that port plus 1000, or plus `grpc_port_offset`. Pass an
-  `AddressServer` instead to read the list from an address server.
+- `servers` lists the `host:port` HTTP addresses of the servers, port 8848 by
+  default. The client reaches gRPC on that port plus 1000, or plus
+  `grpc_port_offset`. Pass an `AddressServer` instead to read the list from an
+  address server.
 - `namespace` is the namespace id of the configurations or services; leave it
   out for the public one.
 - `auth` takes `PasswordAuth` for a Nacos user, which logs in and renews its
   token, or `AccessKeyAuth` for an access key pair that signs each request.
 - `tls` enables TLS on gRPC, with the CA, client certificate and key you give.
-  It does not apply to an `AddressServer`: one behind a private CA takes
-  `http=HttpxTransport(tls=TLS(ca="ca.pem"))`.
+  It does not apply to an `AddressServer`; for one behind a private CA, pass
+  `http=HttpxTransport(tls=TLS(ca="ca.pem"))` to the `AddressServer`.
 
 ## Configuration
 
@@ -157,9 +158,9 @@ await config.remove("app.yaml")
 ```
 
 The server may acknowledge a publish some tens to hundreds of milliseconds
-before a read sees it. A publish with `cas_md5` whose connection fails raises
-`UnansweredError` without being sent again, because the server may have
-written it; read the configuration to find out.
+before a read sees it. If the connection fails during a publish with
+`cas_md5`, it raises `UnansweredError` instead of sending it again, because the
+server may have written it; read the configuration to find out.
 
 ### Watch
 
@@ -190,7 +191,7 @@ async with config.fuzzy_watch("app-*", group_pattern="DEFAULT_GROUP") as events:
 ### Encrypt content
 
 A filter changes content on its way to and from the server. It is any object
-with `on_publish` and `on_read`, and the client applies them in order on a
+with `on_publish` and `on_read`. The client applies its filters in order on a
 publish and in reverse order on a read.
 
 ```python
@@ -271,12 +272,14 @@ async with naming.subscribe("payments") as updates:
 The iterator yields the current instances first, then the new list after each
 change. While a `subscribe` block follows a service, `list_instances` and
 `select_one` read what it holds without asking the server, which suits a hot
-path. `naming.fuzzy_watch("orders-*")` follows which services match a
-pattern, as for configuration.
+path. `naming.fuzzy_watch("orders-*")` follows which services match a pattern,
+as for configuration.
 
 ## Distributed locks
 
-Locks need Nacos 3.3.
+Locks need Nacos 3.3. They are of its non-reentrant type, as those of
+`getNonReentrantLock()` in the Java client, so the two exclude each other on
+the same key.
 
 ```python
 from asyncnacos.lock import LockClient
@@ -288,17 +291,20 @@ async with LockClient(servers=["127.0.0.1:8848"]) as locks:
         await build_report()
 
     # Does not wait: the lease is None if the lock is taken.
-    async with locks.try_lock("daily-report") as lease:
-        if lease is None:
-            print("another worker is on it")
-        else:
+    lease = await locks.try_acquire("daily-report")
+    if lease is None:
+        print("another worker is on it")
+    else:
+        try:
             await build_report()
+        finally:
+            await lease.release()
 ```
 
 While the block runs, the client renews the lock. If the lock is lost, as when
 the connection drops, the body is cancelled at its next `await` and the block
-raises `LockLostError`. Nacos gives no fencing token, so writes that two
-holders must never both make need a version check of their own.
+raises `LockLostError`. Nacos gives no fencing token, so a write that two
+holders must never both make needs a version check of its own.
 
 When holding the lock does not fit one block, acquire a lease and release it
 yourself. The client renews it in the background until then:
@@ -314,8 +320,7 @@ finally:
 
 Nothing is cancelled when such a lease is lost: `lease.held` turns false, so
 check it before each step that needs the lock. The blocking API cannot cancel
-a body either, so check `lease.held` there in a `with locks.lock(...)` block
-too.
+a body either, so check `lease.held` in its `with locks.lock(...)` blocks too.
 
 ## Local snapshots and failover
 
@@ -327,8 +332,8 @@ config = ConfigClient(servers=["127.0.0.1:8848"], storage=FileStorage("/var/lib/
 
 With storage, the client saves what it reads under `snapshot/` and returns it
 when no server answers. Files that an operator writes under `failover/` take
-precedence over the server, such as
-`failover/public/config/DEFAULT_GROUP/app.yaml` for a configuration or
+precedence over the server: for example
+`failover/public/config/DEFAULT_GROUP/app.yaml` for a configuration, or
 `failover/public/naming/DEFAULT_GROUP/orders.json` for a service. Pass your
 own `Storage` to keep the data elsewhere.
 

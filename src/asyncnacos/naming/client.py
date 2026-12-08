@@ -92,13 +92,14 @@ class NamingClient:
     """A client of the Nacos naming service, open while its `async with` block runs.
 
     Entering connects to a server and starts the background work: keeping the registered instances, the
-    subscriptions and the fuzzy watches on each session, reading the failover data of followed services, and
+    subscriptions and the fuzzy watches on each session, reading the failover data of followed services and
     saving snapshots. Leaving normally ends every subscription and watch, saves pending snapshots and closes the
-    connection, with which the server drops the ephemeral instances, subscriptions and watches of the client; an
-    exception or a cancellation releases everything at once. A failure of background work is logged and
-    retried, never raised into the block. Calling a method outside the block raises RuntimeError. One block may
-    be open at a time: entering the client while it is open raises RuntimeError, and entering it again after its
-    block has left reconnects.
+    connection, with which the server drops the ephemeral instances, subscriptions and watches of the client.
+    Leaving by an exception or a cancellation releases everything at once. Background failures are logged and
+    retried, never raised into the block.
+
+    Calling a method outside the block raises RuntimeError. One block may be open at a time: entering the client
+    while it is open raises RuntimeError, and entering it again after its block has left reconnects.
     """
 
     def __init__(self, **kwargs: Unpack[ClientArgs]) -> None:
@@ -166,9 +167,11 @@ class NamingClient:
         Blocks of one service may overlap: the server holds the union of the instances of the open blocks, and
         leaving a block removes only what no other open block registers. An instance is identified by its
         address, port and cluster; of two blocks that describe one instance, the one opened later wins. The
-        instances are registered again after each reconnection. Entering the block, and leaving it normally,
-        wait up to the timeout for the server to take the change, which leaving then leaves to the background;
-        an exception or a cancellation leaves it to the background at once.
+        instances are registered again after each reconnection.
+
+        Entering the block and leaving it normally wait up to the timeout for the server to take the change;
+        leaving then leaves the rest to the background. Leaving by an exception or a cancellation leaves the
+        change to the background at once.
 
         Args:
             service: The service name: not blank, without whitespace or `@@`.
@@ -301,13 +304,16 @@ class NamingClient:
         """Follow the instances of a service while the context is open.
 
         The iterator yields the current selection first, then each selection whose instances differ from the
-        last one yielded, an empty one included. Failover data of the service wins over the server; a change to
-        it is seen within 5 seconds. When the server fails on entering, for any reason but a refused permission,
-        the snapshot stands in until a subscription succeeds. A reader that falls behind skips to the latest
-        selection. Subscriptions of one service share one subscription on the server, which leaving the last of
-        them normally ends and which is made again after each reconnection. Deleting the failover data returns the
-        iteration to the server value, or keeps the failover value until the server has sent one. The iteration
-        ends when the client closes.
+        last one yielded, an empty one included. A reader that falls behind skips to the latest selection. The
+        iteration ends when the client closes.
+
+        Failover data of the service wins over the server, and a change to it is seen within 5 seconds. Once it
+        is deleted, the iteration returns to the server value, or keeps the failover value until the server sends
+        one. When the server fails on entering, for any reason but a refused permission, the snapshot stands in
+        until a subscription succeeds.
+
+        Subscriptions of one service share one subscription on the server, which is made again after each
+        reconnection and ended when the last of them leaves normally.
 
         Args:
             service: The service name.
@@ -359,13 +365,14 @@ class NamingClient:
     ) -> AbstractAsyncContextManager[AsyncIterator[ServiceKeyEvent]]:
         """Follow which services of the namespace match the patterns while the context is open.
 
-        A pattern is exact, `*`, `prefix*`, `*suffix` or `*infix*`. The iterator yields an `added` event for each
-        matching service the server reports, then `added` and `removed` events as services start and stop
-        matching. A reader that falls behind gets at most one pending event per service, and none for a service
-        that came and went meanwhile. Watches of one pattern share one watch on the server, which is watched
-        again after each reconnection. It needs a Nacos 3 server; the iteration ends when the client closes, and
-        raises when the client reconnects to a server that cannot keep the watch, which a watch started
-        afterwards does not inherit.
+        Needs Nacos 3. A pattern is exact, `*`, `prefix*`, `*suffix` or `*infix*`. The iterator yields an `added`
+        event for each matching service the server reports, then `added` and `removed` events as services start
+        and stop matching. A reader that falls behind gets at most one pending event per service, and none for a
+        service that came and went meanwhile. The iteration ends when the client closes.
+
+        Watches of one pattern share one watch on the server, which is watched again after each reconnection. If
+        the client reconnects to a server that cannot keep the watch, the iteration raises; a watch started
+        afterwards starts afresh.
 
         Args:
             service_pattern: The pattern of the service names.
