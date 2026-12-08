@@ -52,7 +52,9 @@ class TLS:
         self.cert = _read(cert)
         self.key = _read(key)
         self.server_name = server_name
-        self.ssl_context = ssl.create_default_context(cadata=None if self.ca is None else self.ca.decode("ascii"))
+        self.ssl_context = ssl.create_default_context(
+            cadata=None if self.ca is None else self.ca.decode("ascii", "ignore")
+        )
         if cert is not None and key is not None:
             # Python's ssl module loads a client certificate only from files.
             self.ssl_context.load_cert_chain(cert, key)

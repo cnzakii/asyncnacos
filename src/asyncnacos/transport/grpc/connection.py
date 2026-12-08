@@ -15,7 +15,7 @@ import grpc
 import msgspec
 
 from asyncnacos import __version__
-from asyncnacos.exceptions import ProtocolError, UnavailableError
+from asyncnacos.exceptions import ProtocolError, UnansweredError, UnavailableError
 from asyncnacos.protocol import Message, Request, Response, decode, encode
 from asyncnacos.protocol.abilities import CLIENT_ABILITIES
 from asyncnacos.protocol.messages.connection import (
@@ -34,7 +34,6 @@ from asyncnacos.utils.background import background
 from ..address import Address
 from ..rpc import PushHandler
 from ..tls import TLS
-from .tls import channel_credentials, channel_options
 
 __all__ = ["Connection", "ConnectionSettings", "open_connection"]
 
@@ -114,7 +113,8 @@ class Connection:
             The response, whatever its result code or type.
 
         Raises:
-            UnavailableError: The call failed, timed out or was cut by the closing channel.
+            UnansweredError: The call failed, timed out or was cut by the closing channel; the server may have
+                handled the request.
             ProtocolError: The server answered with something other than a response.
         """
         response = await _call(self._unary, self.address, message, headers, timeout, self._client_ip)
@@ -262,7 +262,11 @@ async def open_connection(
     channel = _channel(target, settings.tls)
     connection: Connection | None = None
     try:
-        client_ip = await anyio.to_thread.run_sync(_local_ip, target)
+        # A resolver that hangs must not outlast the timeout, nor a cancellation such as the client closing.
+        with anyio.move_on_after(settings.timeout) as resolving:
+            client_ip = await anyio.to_thread.run_sync(_local_ip, target, abandon_on_cancel=True)
+        if resolving.cancelled_caught:
+            raise UnavailableError(f"{target.host} did not resolve within {settings.timeout} s")
         response = await _call(
             channel.unary_unary(_REQUEST_METHOD), address, ServerCheckRequest(), {}, settings.timeout, client_ip
         )
@@ -306,9 +310,11 @@ def _local_ip(target: Address) -> str:
 def _channel(target: Address, tls: TLS | None) -> grpc.aio.Channel:
     if tls is None:
         return grpc.aio.insecure_channel(str(target), options=_CHANNEL_OPTIONS)
-    return grpc.aio.secure_channel(
-        str(target), channel_credentials(tls), options=_CHANNEL_OPTIONS + channel_options(tls)
+    credentials = grpc.ssl_channel_credentials(
+        root_certificates=tls.ca, private_key=tls.key, certificate_chain=tls.cert
     )
+    override = () if tls.server_name is None else (("grpc.ssl_target_name_override", tls.server_name),)
+    return grpc.aio.secure_channel(str(target), credentials, options=_CHANNEL_OPTIONS + override)
 
 
 async def _call(
@@ -319,16 +325,18 @@ async def _call(
     timeout: float,
     client_ip: str,
 ) -> Response:
+    task = asyncio.current_task()
+    cancellations = 0 if task is None else task.cancelling()
     try:
         data = await _grpc(method(encode(message, headers, client_ip), timeout=timeout))
     except grpc.aio.AioRpcError as exc:
-        raise UnavailableError(f"{type(message).__name__} to {address} failed: {exc.code().name}") from exc
+        raise UnansweredError(f"{type(message).__name__} to {address} failed: {exc.code().name}") from exc
     except asyncio.CancelledError:
-        # grpc.aio also cancels the calls of a channel that closes; only a cancellation of this task propagates.
-        task = asyncio.current_task()
-        if task is not None and task.cancelling():
+        # grpc.aio also cancels the calls of a channel that closes; only a cancellation that this task received
+        # during the call propagates. One it received before still counts while its shielded cleanup sends this.
+        if task is not None and task.cancelling() > cancellations:
             raise
-        raise UnavailableError(f"{type(message).__name__} to {address} failed: the connection closed") from None
+        raise UnansweredError(f"{type(message).__name__} to {address} failed: the connection closed") from None
     response, _ = decode(data)
     if not isinstance(response, Response):
         raise ProtocolError(f"{address} answered {type(message).__name__} with a {type(response).__name__}")

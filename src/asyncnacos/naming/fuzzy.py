@@ -57,24 +57,22 @@ class _Dialect:
 class FuzzyWatches(fuzzy.FuzzyWatches[ServiceKey, ServiceKeyEvent]):
     """The fuzzy watches of services of a client; see `asyncnacos.core.fuzzy.FuzzyWatches`."""
 
-    def __init__(self, rpc: Rpc, *, namespace: str, backoff: Backoff, timeout: float, resync: float = 180.0) -> None:
+    def __init__(self, rpc: Rpc, *, namespace: str, backoff: Backoff, timeout: float) -> None:
         """Prepare to watch; nothing is sent until a watch starts.
 
         Args:
             rpc: The transport.
             namespace: The namespace of the requests, `public` for the public one.
             backoff: The delays between failed watches.
-            timeout: Seconds that the end of the last watch of a pattern waits for the server to cancel it.
-            resync: Seconds between renewals of every watched pattern.
+            timeout: Seconds that the first watch of a pattern waits for the server, and the end of the last one.
         """
         super().__init__(
             rpc,
             _Dialect(namespace),
             namespace=namespace,
-            action="watch the fuzzy service patterns",
+            what="fuzzy service patterns",
             backoff=backoff,
             timeout=timeout,
-            resync=resync,
         )
 
     def watch(self, watched: ServicePattern) -> AbstractAsyncContextManager[AsyncIterator[ServiceKeyEvent]]:

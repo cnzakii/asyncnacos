@@ -17,7 +17,6 @@ from asyncnacos.protocol.messages.naming import (
     NamingFuzzyWatchRequest,
     NamingFuzzyWatchResponse,
     NamingFuzzyWatchSyncRequest,
-    NamingFuzzyWatchSyncResponse,
     NotifySubscriberRequest,
     NotifySubscriberResponse,
     PersistentInstanceRequest,
@@ -229,7 +228,7 @@ def test_message_encodes_to_the_json_the_server_reads(message: Message, expected
 
 @pytest.mark.parametrize(
     "response",
-    [NamingFuzzyWatchResponse, NamingFuzzyWatchSyncResponse, NamingFuzzyWatchChangeNotifyResponse],
+    [NamingFuzzyWatchResponse, NamingFuzzyWatchChangeNotifyResponse],
 )
 def test_empty_response_encodes_the_success_envelope(response):
     assert json.loads(msgspec.json.encode(response())) == _ENVELOPE

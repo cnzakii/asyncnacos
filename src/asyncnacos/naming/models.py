@@ -36,19 +36,23 @@ _HEART_BEAT_INTERVAL = ("preserved.heart.beat.interval", 5000)
 _HEART_BEAT_TIMEOUT = ("preserved.heart.beat.timeout", 15000)
 _IP_DELETE_TIMEOUT = ("preserved.ip.delete.timeout", 30000)
 
-ServiceName = Annotated[str, msgspec.Meta(pattern=r"\A(?!@)(?:(?!@@)\S)+\Z", max_length=512)]
-"""A service name: not blank, without whitespace or `@@`, not starting with `@`, as the server requires."""
+# The rules of the server, alibaba/nacos@3.3.1:common/src/main/java/com/alibaba/nacos/common/paramcheck/ParamCheckRule.java:38-48
+ServiceName = Annotated[str, msgspec.Meta(pattern=r"\A(?!@)(?:(?!@@)[^\u4E00-\u9FA5\s])+\Z", max_length=512)]
+"""A service name: not blank, without whitespace, CJK ideographs or `@@`, not starting with `@`, as the server
+requires."""
 
-Group = Annotated[str, msgspec.Meta(pattern=r"\A[\w.:-]+\Z", max_length=128)]
-"""A group: not blank, of letters, digits and `_-.:` only."""
+Group = Annotated[str, msgspec.Meta(pattern=r"\A[A-Za-z0-9_.:-]+\Z", max_length=128)]
+"""A group: not blank, at most 128 ASCII letters, digits and `_-.:`, as the server requires."""
 
 Cluster = Annotated[str, msgspec.Meta(pattern=r"\A[0-9A-Za-z-]+\Z", max_length=64)]
 """A cluster name: ASCII letters, digits and `-`, as the Nacos client requires."""
 
-ServiceNamePattern = Annotated[str, msgspec.Meta(pattern=r"\A(?:\*|\*?(?:(?!@@|>>)[^\s*])+\*?)\Z", max_length=512)]
+ServiceNamePattern = Annotated[
+    str, msgspec.Meta(pattern=r"\A(?:\*|\*?(?:(?!@@|>>)[^\s*\u4E00-\u9FA5])+\*?)\Z", max_length=512)
+]
 """A pattern of service names: `*`, or a service name without `>>` with `*` before it, after it or both."""
 
-GroupPattern = Annotated[str, msgspec.Meta(pattern=r"\A(?:\*|\*?[\w.:-]+\*?)\Z", max_length=128)]
+GroupPattern = Annotated[str, msgspec.Meta(pattern=r"\A(?:\*|\*?[A-Za-z0-9_.:-]+\*?)\Z", max_length=128)]
 """A pattern of groups: `*`, or a group with `*` before it, after it or both."""
 
 
@@ -94,7 +98,7 @@ class Instance(msgspec.Struct, frozen=True, kw_only=True):
             interval no greater than either timeout.
     """
 
-    ip: Annotated[str, msgspec.Meta(pattern=r"\A\S+\Z", max_length=128)]
+    ip: Annotated[str, msgspec.Meta(pattern=r"\A[^\s\u4E00-\u9FA5]+\Z", max_length=128)]
     port: Annotated[int, msgspec.Meta(ge=0, le=65535)]
     weight: Annotated[float, msgspec.Meta(ge=0, le=10000)] = 1.0
     enabled: bool = True

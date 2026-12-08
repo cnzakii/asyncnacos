@@ -1,7 +1,7 @@
 """Followed, a key that a client follows on the server and in its failover data, and follow_failover."""
 
-from collections.abc import Callable, Hashable, Iterable, Mapping
-from typing import Generic, NoReturn, TypeVar
+from collections.abc import Awaitable, Callable, Hashable, Iterable, Mapping
+from typing import Generic, NoReturn, TypeVar, cast
 
 import anyio
 
@@ -11,7 +11,7 @@ from asyncnacos.utils.latest import Latest
 
 from .local import LocalData
 
-__all__ = ["Followed", "close_all", "follow_failover"]
+__all__ = ["Followed", "close_all", "follow_failover", "server_value"]
 
 K = TypeVar("K", bound=Hashable)
 V = TypeVar("V")
@@ -62,16 +62,31 @@ class Followed(Generic[V]):
         return current[0] if current else None
 
     def take(self, value: V) -> None:
-        """Hold `value` as the value the server sent, and hand the readers what they read now."""
+        """Hold `value` as the value the server sent, and hand the readers what they read now.
+
+        Raises:
+            Exception: Whatever `show` raised; `value` is then not held, so that the key still differs from the
+                server and is read from it again.
+        """
+        held = self._server
         self._server = (value,)
-        self.publish()
+        try:
+            self.publish()
+        except BaseException:
+            self._server = held
+            raise
 
     def publish(self) -> None:
-        """Hand the readers what they read now, when it changed."""
+        """Hand the readers what they read now, when it changed.
+
+        Raises:
+            Exception: Whatever `show` raised; the readers then stay on what they read, and the next call shows
+                the value again.
+        """
         current = self._current()
         if current and current != self._shown:
-            self._shown = current
             self.values.publish(current[0] if self._show is None else self._show(current[0]))
+            self._shown = current
 
     def _current(self) -> tuple[V] | tuple[()]:
         if self.failover is not None:
@@ -79,6 +94,16 @@ class Followed(Generic[V]):
         if self._server:
             return self._server
         return () if self.stand_in is None else (self.stand_in,)
+
+
+async def server_value(followed: Followed[V], settled: Callable[[], Awaitable[None]]) -> V:
+    """Return the value that the server sent of a followed key once `settled` returns, which a sync then took.
+
+    Raises:
+        Exception: Whatever `settled` raised; see `EntryLifecycle.open`.
+    """
+    await settled()
+    return cast(V, followed.server)
 
 
 async def follow_failover(
@@ -91,22 +116,27 @@ async def follow_failover(
 ) -> NoReturn:
     """Read the failover data of every followed key every `interval` seconds, until cancelled.
 
+    A key whose data cannot be read, or whose value cannot be shown, is reported by the shared policy with the
+    key and read again in the next round; the other keys are read all the same.
+
     Args:
         local: Where the failover data is read.
         followed: The followed keys, read anew each round.
         local_key: The key that the local copies of a followed key are kept under.
         interval: Seconds between rounds.
-        action: What a round does, for the log, completing "Could not ...".
+        action: What reading one key does, for the log, completing "Could not ...".
     """
     while True:
         await anyio.sleep(interval)
-        try:
-            for key, each in list(followed.items()):
+        recovered = True
+        for key, each in list(followed.items()):
+            try:
                 each.failover = await local.failover(local_key(key))
                 each.publish()
-        except Exception as exc:
-            report_failure(exc, action, interval)
-        else:
+            except Exception as exc:
+                recovered = False
+                report_failure(exc, f"{action} for {key!r}", interval)
+        if recovered:
             report_recovery()
 
 

@@ -1,48 +1,116 @@
-"""Reconciler, the one implementation of keeping what the server holds equal to what the client wants."""
+"""Reconciler, the one engine that makes the server hold what the client declares, with the one failure policy."""
 
+import logging
 import math
-import weakref
-from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Hashable, Iterable, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager
-from typing import Generic, NoReturn, TypeVar
+from collections.abc import Awaitable, Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from typing import Generic, TypeVar
 
 import anyio
+from anyio.abc import TaskGroup
 
-from asyncnacos.exceptions import UnavailableError
+from asyncnacos.exceptions import UnansweredError, UnavailableError
 from asyncnacos.transport.rpc import Session
 from asyncnacos.utils.backoff import Backoff
-from asyncnacos.utils.failure import report_failure, report_recovery
+from asyncnacos.utils.failure import log_failure, log_recovery
 
-__all__ = ["Check", "KeySync", "Reconciler"]
+__all__ = ["RESYNC", "Check", "KeySync", "Reconciler"]
+
+_logger = logging.getLogger(__name__)
 
 K = TypeVar("K", bound=Hashable)
 V = TypeVar("V")
 
-KeySync = Callable[[Session, K, V | None], Awaitable[None]]
-"""Makes the server hold, on one session, the value of a key, or nothing for a key that maps to None."""
+RESYNC = 180.0
+"""Seconds for which a request that failed may still reach the server, after which its key is synced again; also the
+interval at which the official client sends all of its listens and fuzzy watches again; see
+alibaba/nacos@3.3.1:client/src/main/java/com/alibaba/nacos/client/config/impl/ClientWorker.java:828
+"""
 
-Check = Callable[[Session, Mapping[K, V | None]], Awaitable[Iterable[K]]]
-"""Checks a batch of keys with requests that cover several keys, and returns those that still need a sync."""
+# The most requests that one reconciler keeps on their way, so that a new session is not sent every key at once.
+_IN_FLIGHT = 32
+
+KeySync = Callable[[Session, K, V | None], Awaitable[None]]
+"""Makes the server hold, on the given session alone, the value of a key, or nothing for a key that maps to None."""
+
+Check = Callable[[Session, Mapping[K, V]], Awaitable[Iterable[K]]]
+"""Compares wanted keys with the server in requests that cover several keys, and returns those that need a sync.
+
+It may make the session hold again what it holds already, as one request both listens to configurations and
+compares them, but it releases nothing.
+"""
+
+
+class _Waiter:
+    """A caller that awaits the answer to a sync of a key, and the refusal it gets unless it waits through them."""
+
+    __slots__ = ("done", "error", "patient")
+
+    def __init__(self, patient: bool) -> None:
+        self.done = anyio.Event()
+        self.error: Exception | None = None
+        self.patient = patient
+
+
+class _Key(Generic[V]):
+    """What a reconciler plans for one key.
+
+    Attributes:
+        due: When the key is synced next, on the AnyIO clock; infinite while nothing is planned.
+        doubt: Until when a request for the key that failed may still reach the server.
+        patience: Until when the key is retried with its backoff while the server refuses it.
+        until: When the server keeps nothing of a released key anyway.
+        busy: Whether a request for the key is on its way.
+        delays: The delays of its next retries while its syncs fail, else None.
+        failing: What the last sync of the key failed to do, as it was logged, if the server refused it.
+        last: The last wanted value that a sync of the key started with.
+        asked: The callers that await the answer to the request on its way.
+        waiters: The callers that await the answer to the next one.
+    """
+
+    __slots__ = ("asked", "busy", "delays", "doubt", "due", "failing", "last", "patience", "until", "waiters")
+
+    def __init__(self) -> None:
+        self.due = -math.inf
+        self.doubt = -math.inf
+        self.patience = math.inf
+        self.until = math.inf
+        self.busy = False
+        self.delays: Iterator[float] | None = None
+        self.failing: str | None = None
+        self.last: V | None = None
+        self.asked: list[_Waiter] = []
+        self.waiters: list[_Waiter] = []
 
 
 class Reconciler(Generic[K, V]):
-    """Makes each session of a connection hold what the client wants for a set of keys.
+    """Makes each session of a connection hold what the client wants for a set of keys, key by key.
 
-    The client keeps what it wants in `wanted`, a mapping from each key to its value, and marks a key whenever
-    what the server holds for it may differ: after a change of the wanted value, after an owner gave up removing
-    it, or after a push says the server changed it. While a session is served, the marked keys are synced one
-    by one, each with its wanted value, or with None when it is no longer wanted. At the start of each session
-    every wanted key is synced, because a new connection holds nothing; every `resync` seconds, all of them are
-    synced again.
+    The client declares what it wants in `wanted`, a mapping from each key to its value, and calls `mark(key)`
+    whenever a key may differ from the server: its wanted value changed, or a push says that the server changed
+    it. The reconciler alone sends the requests, through `sync`, with the wanted value of the key at that time,
+    or None once it is no longer wanted. Each key has one request on its way at most, so its changes reach the
+    server in the order they were made, and a key never waits for another, beyond the few dozen requests that a
+    reconciler keeps on their way at once. A caller that needs the outcome of its change marks the key, then
+    awaits `settled(key)`.
 
-    A failure is kept to its key: the other keys are synced all the same, each failure is reported by the shared
-    policy with its key, and only the failed keys are synced again after the backoff, so `serve` never fails.
-    UnavailableError says that no server answers, which the other keys would meet too, so it ends the round and
-    leaves every key not yet synced to the retry. A failure of `check` covers its whole batch.
+    While a session is served, a key is synced:
 
-    Every change of what the server holds for a key, by `sync`, by `check` or by an owner, happens while holding
-    the lock of that key, `locked(key)`, so that changes reach the server in the order they were made. A sync
-    holds the lock of its own key alone; a check holds those of its batch.
+    - at the start of the session, because a new connection holds nothing, and at once when it is marked;
+    - with `refresh`, `RESYNC` seconds after each sync, for as long as it is wanted;
+    - after a failure, as the outcome of the request says, which is the one failure policy of the client:
+
+      - UnavailableError, raised as itself or as UnansweredError, says that no server answered, which is no fault
+        of the key: the key is retried with a backoff of its own for as long as it takes, and the failure is
+        logged without the key. After UnansweredError the request may still reach the server, even after those
+        that followed it, so the key is synced once more `RESYNC` seconds later.
+      - Any other exception says that the server refused the key, which may be an error that passes: the key
+        is retried with its backoff for `RESYNC` seconds at most, and synced once more at their end if a retry
+        succeeded. After them it is given up with one warning: a released key is forgotten, and a wanted one
+        is tried again only every `RESYNC` seconds.
+
+    A key that is no longer wanted is forgotten once it was released with no sync left to make, when the time
+    given to `mark` as `until` has passed, and when the session ends, since the server drops what a closed
+    connection held. `serve` never fails.
     """
 
     def __init__(
@@ -51,103 +119,308 @@ class Reconciler(Generic[K, V]):
         wanted: Mapping[K, V],
         *,
         action: str,
+        release: str,
         backoff: Backoff,
-        resync: float | None = None,
+        refresh: bool,
         check: Check[K, V] | None = None,
     ) -> None:
         """Prepare to serve; nothing runs until `serve` is called.
 
         Args:
-            sync: Makes the server hold the value of one key on a session; it raises to have the key retried.
+            sync: Makes the server hold the value of one key on a session, which it sends its requests on alone;
+                what it raises decides the retry, see the class.
             wanted: What the client wants, read as each key is synced; the client keeps changing it.
-            action: What a sync does, for the log, completing "Could not ...".
-            backoff: The delays between rounds that failed.
-            resync: Seconds between syncs of every wanted key, or None to sync only marked keys.
-            check: Runs first for each round of marked keys, which it narrows down to those it returns; None
-                syncs every marked key.
+            action: What the sync of a wanted key does, for the log, completing "Could not ...".
+            release: What the sync of a key that is no longer wanted does, for the log, likewise.
+            backoff: The delays between the retries of a failed key.
+            refresh: Whether a wanted key is synced again every `RESYNC` seconds, which finds what the server
+                changed without a push. False is for a sync that the server announces to other clients each
+                time, such as a registration, which it pushes to every subscriber of the service.
+            check: Runs first for the wanted keys that are due together, which it narrows down to those it
+                returns; None syncs every key that is due. A check that the server refuses is run again on each
+                half of its keys, down to the key that the server refuses, which alone fails.
         """
         self._sync = sync
         self._wanted = wanted
         self._action = action
+        self._release = release
         self._backoff = backoff
-        self._resync = resync
+        self._refresh = refresh
         self._check = check
-        self._marked: set[K] = set()
+        # Every key that is wanted, awaits a sync or may still be held by the session.
+        self._keys: dict[K, _Key[V]] = {}
+        # What failed for want of an answer, as it was logged, until a sync succeeds.
+        self._down: set[str] = set()
         self._wake = anyio.Event()
-        self._locks: weakref.WeakValueDictionary[K, anyio.Lock] = weakref.WeakValueDictionary()
+        self._limit = anyio.Semaphore(_IN_FLIGHT)
+        self._serving = False
 
-    def mark(self, *keys: K) -> None:
-        """Sync `keys` on the session being served, or on the next one; marking never waits."""
-        self._marked.update(keys)
+    def mark(self, *keys: K, until: float = math.inf) -> None:
+        """Sync `keys` at once on the session being served, or on the next one; marking never waits.
+
+        Args:
+            keys: The keys that may differ from the server.
+            until: For keys that are not wanted: when the server keeps nothing of them anyway, on the AnyIO
+                clock, as when what they held expires. They are then forgotten, synced or not.
+        """
+        for key in keys:
+            if key in self._wanted or self._serving:
+                state = self._state(key)
+                state.due, state.until = -math.inf, until
+            elif key in self._keys:
+                # Without a session, the server holds nothing of a key that is not wanted.
+                self._forget(key)
         self._wake.set()
 
-    @asynccontextmanager
-    async def locked(self, key: K) -> AsyncGenerator[None]:
-        """Hold the lock of `key`, which every change of what the server holds for it holds."""
-        lock = self._locks.get(key)
-        if lock is None:
-            lock = self._locks[key] = anyio.Lock()
-        async with lock:
-            yield
+    async def settled(self, key: K, timeout: float | None = None, *, patient: bool = False) -> None:
+        """Return once the server answered a sync of `key` that started after its last mark.
 
-    async def serve(self, session: Session) -> NoReturn:
-        """Sync every wanted key on `session`, then each marked key and the periodic resyncs, until cancelled.
+        A caller that changed what is wanted of a key marks it, then awaits the outcome of its change here. A key
+        that awaits no sync is settled at once, as is one that the reconciler forgets meanwhile, of which the
+        server holds nothing.
 
-        Run it once per session, as `each_session` does. Marks left from an earlier session are dropped, since
-        what that connection held went with it.
+        Args:
+            key: The key.
+            timeout: The most seconds to wait, or None to wait for as long as it takes.
+            patient: Whether to wait through the refusals of the server, for the retries of the reconciler,
+                until one succeeds or the reconciler forgets the key. Nothing is raised then without `timeout`.
+
+        Raises:
+            UnavailableError: No server answered within `timeout`: as UnansweredError when a request for the key
+                may still reach a server, else as itself. The reconciler goes on trying.
+            Exception: Whatever the server refused the sync with, which the reconciler retries by its policy.
         """
-        self._marked = set(self._wanted)
-        delays = self._backoff.delays()
-        resync_at = self._next_resync()
-        while True:
-            if not self._marked:
-                with anyio.move_on_after(resync_at - anyio.current_time()):
-                    await self._wake.wait()
-            self._wake = anyio.Event()
-            if anyio.current_time() >= resync_at:
-                self._marked.update(self._wanted)
-                resync_at = self._next_resync()
-            batch, self._marked = self._marked, set()
-            failed, failures = await self._round(session, batch)
-            if not failed:
-                report_recovery()
-                delays = self._backoff.delays()
-                continue
-            self._marked.update(failed)
-            delay = next(delays)
-            for action, exc in failures:
-                report_failure(exc, action, delay)
-            await anyio.sleep(delay)
+        state = self._keys.get(key)
+        if state is None:
+            return
 
-    def _next_resync(self) -> float:
-        return anyio.current_time() + (math.inf if self._resync is None else self._resync)
+        waiter = _Waiter(patient)
+        if state.due <= anyio.current_time():
+            state.waiters.append(waiter)
+        elif state.busy:
+            state.asked.append(waiter)
+        elif state.delays is not None:
+            state.waiters.append(waiter)
+        else:
+            return
+        with anyio.move_on_after(timeout):
+            await waiter.done.wait()
+            if waiter.error is not None:
+                raise waiter.error
+            return
+        state = self._keys.get(key)
+        sent = state is not None and (state.busy or anyio.current_time() < state.doubt)
+        failure = UnansweredError if sent else UnavailableError
+        raise failure(f"No server answered within {timeout} s: could not {self._verb(key)} for {key!r}")
 
-    async def _round(self, session: Session, keys: Collection[K]) -> tuple[set[K], list[tuple[str, Exception]]]:
-        """Sync `keys`, and return those to retry with the failures to report, each with what failed."""
+    def last(self, key: K) -> V | None:
+        """Return the last wanted value that a sync of `key` started with, or None if none is known.
+
+        A release that has to name what it releases reads it here; the value is kept until the key is forgotten.
+        """
+        state = self._keys.get(key)
+        return None if state is None else state.last
+
+    async def serve(self, session: Session) -> None:
+        """Sync every wanted key on `session`, then each key when it is due, until cancelled.
+
+        Run it once per session, as `each_session` does.
+        """
+        for key in self._wanted:
+            self._state(key)
+        self._serving = True
         try:
-            pending = list(await self._checked(session, keys))
+            async with anyio.create_task_group() as tasks:
+                while True:
+                    due = self._due()
+                    if not due:
+                        self._wake = anyio.Event()
+                        idle = (state for state in self._keys.values() if not state.busy)
+                        with anyio.move_on_at(min((min(state.due, state.until) for state in idle), default=math.inf)):
+                            await self._wake.wait()
+                        continue
+                    self._send(tasks, session, due)
+        finally:
+            self._serving = False
+            self._reset()
+
+    def _state(self, key: K) -> _Key[V]:
+        state = self._keys.get(key)
+        if state is None:
+            state = self._keys[key] = _Key()
+        return state
+
+    def _verb(self, key: K) -> str:
+        return self._action if key in self._wanted else self._release
+
+    def _due(self) -> list[K]:
+        """Return the keys to sync now, after forgetting those that the server keeps nothing of anyway."""
+        now = anyio.current_time()
+        due: list[K] = []
+        for key, state in list(self._keys.items()):
+            if state.busy:
+                continue
+            if state.until <= now and key not in self._wanted:
+                if state.delays is not None:
+                    _logger.warning("Gave up trying to %s for %r, which the server keeps no longer", self._release, key)
+                self._forget(key)
+            elif state.due <= now:
+                due.append(key)
+        return due
+
+    def _send(self, tasks: TaskGroup, session: Session, due: Sequence[K]) -> None:
+        """Start one request for each of `due`, with what is wanted of it now."""
+        batch: dict[K, V] = {}
+        for key in due:
+            state = self._keys[key]
+            # A mark that comes during the request makes the key due again.
+            state.busy, state.due = True, math.inf
+            state.asked, state.waiters = state.waiters, []
+            value = self._wanted.get(key)
+            if value is not None:
+                state.last, state.until = value, math.inf
+            if value is None or self._check is None:
+                tasks.start_soon(self._sync_key, session, key, value)
+            else:
+                batch[key] = value
+        if self._check is not None and batch:
+            tasks.start_soon(self._check_keys, tasks, session, self._check, batch)
+
+    async def _check_keys(self, tasks: TaskGroup, session: Session, check: Check[K, V], values: Mapping[K, V]) -> None:
+        keys = list(values)
+        try:
+            async with self._limit:
+                pending = set(await check(session, values))
+        except UnavailableError as exc:
+            self._unanswered(keys, exc, self._action)
         except Exception as exc:
-            return set(keys), [(self._action, exc)]
-        failed: set[K] = set()
-        failures: list[tuple[str, Exception]] = []
-        for index, key in enumerate(pending):
-            try:
-                async with self.locked(key):
-                    await self._sync(session, key, self._wanted.get(key))
-            except UnavailableError as exc:
-                failed.update(pending[index:])
-                failures.append((self._action, exc))
-                break
-            except Exception as exc:
-                failed.add(key)
-                failures.append((f"{self._action} for {key!r}", exc))
-        return failed, failures
+            if len(keys) == 1:
+                self._refused(keys[0], exc, self._action)
+                return
+            # A key that the server refuses must not hold back the others of its batch.
+            for half in (keys[: len(keys) // 2], keys[len(keys) // 2 :]):
+                tasks.start_soon(self._check_keys, tasks, session, check, {key: values[key] for key in half})
+        else:
+            for key, value in values.items():
+                if key not in pending:
+                    self._done(key, released=False)
+                elif self._wanted.get(key) is value:
+                    tasks.start_soon(self._sync_key, session, key, value)
+                else:
+                    # Its owner released or replaced it meanwhile: it is synced as it is wanted now instead.
+                    self._unsent(key).due = -math.inf
 
-    async def _checked(self, session: Session, keys: Collection[K]) -> Iterable[K]:
-        if self._check is None or not keys:
-            return keys
+    async def _sync_key(self, session: Session, key: K, value: V | None) -> None:
+        action = self._release if value is None else self._action
+        try:
+            async with self._limit:
+                await self._sync(session, key, value)
+        except UnavailableError as exc:
+            self._unanswered([key], exc, action)
+        except Exception as exc:
+            self._refused(key, exc, action)
+        else:
+            self._done(key, released=value is None)
 
-        async with AsyncExitStack() as stack:
-            for key in keys:
-                await stack.enter_async_context(self.locked(key))
-            return await self._check(session, {key: self._wanted.get(key) for key in keys})
+    def _answered(self, key: K, error: Exception | None) -> _Key[V]:
+        """End the request of `key` that the server answered, with `error` or well, and tell who awaited it."""
+        state = self._keys[key]
+        state.busy = False
+        for waiter in state.asked:
+            if error is not None and waiter.patient:
+                state.waiters.append(waiter)
+            else:
+                waiter.error = error
+                waiter.done.set()
+        state.asked = []
+        self._wake.set()
+        return state
+
+    def _done(self, key: K, *, released: bool) -> None:
+        """Plan the next sync of `key` after one that succeeded."""
+        state = self._answered(key, None)
+        state.delays, state.patience = None, math.inf
+        recovered = sorted(self._down)
+        self._down.clear()
+        # The release of a key that could not be held is no recovery.
+        if state.failing == f"{self._release if released else self._action} for {key!r}":
+            recovered.append(state.failing)
+        state.failing = None
+        if recovered:
+            log_recovery(recovered)
+        now = anyio.current_time()
+        if state.due <= now:
+            return
+
+        if now < state.doubt:
+            state.due = state.doubt
+        elif released and key not in self._wanted:
+            self._forget(key)
+        elif self._refresh:
+            state.due = now + RESYNC
+
+    def _refused(self, key: K, error: Exception, action: str) -> None:
+        """Plan the retry of `key` after the server refused it, or give it up once it was retried for long enough."""
+        state = self._keys[key]
+        action = f"{action} for {key!r}"
+        # A refusal that reaches a caller is the caller's to report.
+        told = not all(waiter.patient for waiter in state.asked) or state.failing == action
+        self._answered(key, error)
+        now = anyio.current_time()
+        if state.patience == math.inf:
+            state.patience = now + RESYNC
+            # What the server refused it may have done all the same, as when a write times out on its side.
+            state.doubt = max(state.doubt, state.patience)
+        state.delays = state.delays or self._backoff.delays()
+        delay = next(state.delays)
+        state.failing = action
+        if now + delay < min(state.patience, state.until):
+            log_failure(error, action, delay, repeated=told)
+            state.due = min(state.due, now + delay)
+            return
+
+        action = f"{action}, which the server keeps refusing"
+        if key in self._wanted or state.due <= now:
+            log_failure(error, action, RESYNC, repeated=False)
+            state.due = min(state.due, now + RESYNC)
+        else:
+            log_failure(error, f"{action}; giving up", None, repeated=False)
+            self._forget(key)
+
+    def _unanswered(self, keys: Sequence[K], error: UnavailableError, action: str) -> None:
+        """Plan one retry of `keys`, whose request no server answered, so that they stay together."""
+        now = anyio.current_time()
+        delays = self._keys[keys[0]].delays or self._backoff.delays()
+        delay = next(delays)
+        for key in keys:
+            state = self._unsent(key)
+            state.delays = delays
+            if isinstance(error, UnansweredError):
+                state.doubt = now + RESYNC
+            state.due = min(state.due, now + delay)
+        log_failure(error, action, delay, repeated=action in self._down)
+        self._down.add(action)
+
+    def _unsent(self, key: K) -> _Key[V]:
+        """End the request of `key` without an answer: who awaited it awaits the next, ahead of who came since."""
+        state = self._keys[key]
+        state.busy = False
+        state.waiters[:0] = state.asked
+        state.asked = []
+        self._wake.set()
+        return state
+
+    def _forget(self, key: K) -> None:
+        """Forget `key`, of which the server holds nothing, which settles it for who awaits it."""
+        for waiter in self._keys.pop(key).waiters:
+            waiter.done.set()
+
+    def _reset(self) -> None:
+        """Forget what the session that ended held: the next one holds nothing, so every wanted key is due on it."""
+        for key, state in list(self._keys.items()):
+            fresh: _Key[V] = _Key()
+            fresh.waiters = state.asked + state.waiters
+            fresh.failing = state.failing
+            self._keys[key] = fresh
+            if key not in self._wanted:
+                self._forget(key)

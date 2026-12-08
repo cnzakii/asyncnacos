@@ -129,23 +129,21 @@ class NamingClient:
         async with AsyncExitStack() as stack:
             stack.enter_context(self._entry)
             stack.callback(setattr, self, "_open", None)
-            remote = await stack.enter_async_context(open_remote("naming", settings, handle=self._handle))
+            rpc = await stack.enter_async_context(open_remote("naming", settings, handle=self._handle))
             local = await stack.enter_async_context(
                 LocalData[ServiceInfo](settings.storage, type=ServiceInfo, failover=failover_info)
             )
-            registrations = Registrations(
-                remote.rpc, namespace=namespace, backoff=settings.backoff, timeout=settings.timeout
-            )
+            registrations = Registrations(rpc, namespace=namespace, backoff=settings.backoff, timeout=settings.timeout)
             subscriptions = Subscriptions(
-                remote.rpc, local, namespace=namespace, backoff=settings.backoff, timeout=settings.timeout
+                rpc, local, namespace=namespace, backoff=settings.backoff, timeout=settings.timeout
             )
-            fuzzy = FuzzyWatches(remote.rpc, namespace=namespace, backoff=settings.backoff, timeout=settings.timeout)
-            self._open = _Open(remote.rpc, namespace, registrations, subscriptions, fuzzy)
+            fuzzy = FuzzyWatches(rpc, namespace=namespace, backoff=settings.backoff, timeout=settings.timeout)
+            self._open = _Open(rpc, namespace, registrations, subscriptions, fuzzy)
             stack.callback(subscriptions.close)
             stack.callback(fuzzy.close)
-            await stack.enter_async_context(background(each_session, remote.rpc, registrations.serve))
-            await stack.enter_async_context(background(each_session, remote.rpc, subscriptions.serve))
-            await stack.enter_async_context(background(each_session, remote.rpc, fuzzy.serve))
+            await stack.enter_async_context(background(each_session, rpc, registrations.serve))
+            await stack.enter_async_context(background(each_session, rpc, subscriptions.serve))
+            await stack.enter_async_context(background(each_session, rpc, fuzzy.serve))
             await stack.enter_async_context(background(subscriptions.follow_failover))
             self._stack = stack.pop_all()
         return self
@@ -168,9 +166,9 @@ class NamingClient:
         Blocks of one service may overlap: the server holds the union of the instances of the open blocks, and
         leaving a block removes only what no other open block registers. An instance is identified by its
         address, port and cluster; of two blocks that describe one instance, the one opened later wins. The
-        instances are registered again after each reconnection. Leaving the block normally waits up to the
-        timeout for the server to take the change, then leaves it to the background; an exception or a
-        cancellation leaves it to the background at once.
+        instances are registered again after each reconnection. Entering the block, and leaving it normally,
+        wait up to the timeout for the server to take the change, which leaving then leaves to the background;
+        an exception or a cancellation leaves it to the background at once.
 
         Args:
             service: The service name: not blank, without whitespace or `@@`.
@@ -179,7 +177,8 @@ class NamingClient:
 
         Raises:
             ValueError: `service`, `group` or an instance is invalid, or no instance is given, on calling.
-            UnavailableError: On entering, no server answered.
+            UnavailableError: On entering, no server answered within the timeout: as UnansweredError when the
+                registration was sent, which is taken back in the background if it reached the server.
             AuthError: On entering, the server refused the permission.
             ServerError: On entering, the server refused the registration, such as for a service of persistent
                 instances.
@@ -365,7 +364,8 @@ class NamingClient:
         matching. A reader that falls behind gets at most one pending event per service, and none for a service
         that came and went meanwhile. Watches of one pattern share one watch on the server, which is watched
         again after each reconnection. It needs a Nacos 3 server; the iteration ends when the client closes, and
-        raises when the client reconnects to a server that cannot keep the watch.
+        raises when the client reconnects to a server that cannot keep the watch, which a watch started
+        afterwards does not inherit.
 
         Args:
             service_pattern: The pattern of the service names.

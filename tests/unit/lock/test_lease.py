@@ -1,19 +1,23 @@
-import math
+import logging
+import time
 import traceback
+from collections import Counter
 from collections.abc import Callable
 from contextlib import suppress
-from typing import Any
 
 import anyio
 import pytest
 from support.fake_lock import ABILITIES, FakeLockServer, connected, open_locks
 from support.fake_rpc import FakeRpc
+from support.helpers import unanswered
 from support.tasks import library_tasks, wait_all_tasks_blocked
 
-from asyncnacos.exceptions import LockLostError, UnavailableError
+from asyncnacos.core import reconcile
+from asyncnacos.core.reconcile import Reconciler
+from asyncnacos.exceptions import AuthError, LockLostError, NacosError, ServerError, UnansweredError
 from asyncnacos.lock.client import Locks
-from asyncnacos.lock.lease import Holdings
-from asyncnacos.protocol import Request, Response
+from asyncnacos.lock.lease import Holdings, Undo
+from asyncnacos.protocol import Response
 from asyncnacos.protocol.messages.connection import ErrorResponse
 from asyncnacos.protocol.messages.lock import (
     LockInstance,
@@ -22,7 +26,7 @@ from asyncnacos.protocol.messages.lock import (
     LockOperationResponse,
     LockResult,
 )
-from asyncnacos.utils.background import background
+from asyncnacos.transport.rpc import Session
 from asyncnacos.utils.backoff import Backoff
 
 pytestmark = pytest.mark.anyio
@@ -54,12 +58,118 @@ async def test_releasing_inside_the_block_releases_once_and_ends_the_renewal() -
 
     with anyio.fail_after(5):
         async with open_locks(fake) as locks, locks.lock("k", ttl=30.0) as lease:
+            await wait_all_tasks_blocked()
+            renewing = _RENEWAL in library_tasks()
             await lease.release()
             await lease.release()
             await wait_all_tasks_blocked()
             tasks = library_tasks()
 
-    assert (server.operations, server.holders, _RENEWAL in tasks) == ([_ACQUIRE, _RELEASE], {}, False)
+    assert (server.operations, server.holders) == ([_ACQUIRE, _RELEASE], {})
+    assert (renewing, _RENEWAL in tasks) == (True, False)
+
+
+async def test_held_is_true_until_the_lease_is_released() -> None:
+    fake, _ = connected()
+
+    with anyio.fail_after(5):
+        async with open_locks(fake) as locks:
+            async with locks.lock("k", ttl=30.0) as lease:
+                during = lease.held
+            after = lease.held
+
+    assert (during, after) == (True, False)
+
+
+async def test_a_lease_whose_ttl_ran_out_while_the_loop_was_blocked_is_not_held_and_its_release_raises() -> None:
+    fake, server = connected()
+
+    with anyio.fail_after(5):
+        async with open_locks(fake) as locks:
+            lease = await locks.acquire("k", ttl=0.2)
+            before = lease.held
+            # No task runs during a blocking call, so the client has not noticed the loss yet.
+            time.sleep(0.25)
+            after = (lease.held, repr(lease))
+            with pytest.raises(LockLostError, match=r"^Lock k was lost: its TTL ran out without renewal$"):
+                await lease.release()
+            await wait_all_tasks_blocked()
+
+    assert (before, after, repr(lease)) == (True, (False, "Lease('k', held)"), "Lease('k', lost)")
+    # No renewal was sent, so the server freed the lock by itself: nothing is left to release.
+    assert server.operations == [_ACQUIRE]
+
+
+async def test_a_block_cancelled_from_outside_is_renewed_and_may_lose_its_lease_while_its_shielded_body_runs() -> None:
+    fake, server = connected()
+
+    with anyio.fail_after(5):
+        async with open_locks(fake, renew_every=0.01) as locks:
+            with anyio.CancelScope() as scope:
+                async with locks.lock("k", ttl=30.0) as lease:
+                    scope.cancel()
+                    with anyio.CancelScope(shield=True):
+                        await fake.requested(LockOperationRequest, len(fake.sent) + 2)
+                        renewed = lease.held
+                        server.holders["k"] = "other"
+                        # The renewal on its way, or the next one, finds the lock taken.
+                        while lease.held:
+                            await wait_all_tasks_blocked()
+            await wait_all_tasks_blocked()
+
+    assert (renewed, scope.cancelled_caught, repr(lease)) == (True, True, "Lease('k', lost)")
+    assert (_RELEASE in server.operations, server.strays) == (False, [])
+
+
+async def test_held_may_be_read_from_another_thread() -> None:
+    fake, _ = connected()
+
+    with anyio.fail_after(5):
+        async with open_locks(fake) as locks:
+            lease = await locks.acquire("k", ttl=30.0)
+            during = await anyio.to_thread.run_sync(lambda: lease.held)
+            await lease.release()
+            after = await anyio.to_thread.run_sync(lambda: lease.held)
+
+    assert (during, after) == (True, False)
+
+
+async def test_losing_a_lease_that_acquire_returned_cancels_nothing_and_its_release_raises_lock_lost(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fake, server = connected()
+
+    with anyio.fail_after(5), caplog.at_level(logging.WARNING, logger="asyncnacos.lock.lease"):
+        async with open_locks(fake, renew_every=0.01) as locks:
+            lease = await locks.acquire("k", ttl=30.0)
+            server.holders["k"] = "other"
+            await fake.requested(LockOperationRequest, 2)
+            # The task that acquired the lease runs on: nothing cancels it.
+            await wait_all_tasks_blocked()
+            held = lease.held
+            # A lost lease stays lost: every release says so.
+            for _ in range(2):
+                with pytest.raises(LockLostError, match=r"^Lock k was lost: the server says"):
+                    await lease.release()
+            await wait_all_tasks_blocked()
+            tasks = library_tasks()
+
+    assert (held, server.operations, server.strays, _RENEWAL in tasks) == (False, [_ACQUIRE, _RENEW], [], False)
+    assert [record.getMessage().split(":")[0] for record in caplog.records] == ["Lost lock k"]
+
+
+async def test_without_renewal_a_lease_that_acquire_returned_is_lost_when_its_ttl_runs_out() -> None:
+    fake, server = connected()
+
+    with anyio.fail_after(5):
+        async with open_locks(fake, renew_every=0.01) as locks:
+            lease = await locks.acquire("k", ttl=0.1, renew=False)
+            while lease.held:
+                await anyio.sleep(0.01)
+            with pytest.raises(LockLostError, match=r"^Lock k was lost: its TTL ran out without renewal$"):
+                await lease.release()
+
+    assert server.operations == [_ACQUIRE]
 
 
 async def test_losing_the_lease_cancels_the_body_and_the_block_raises_lock_lost() -> None:
@@ -99,10 +209,13 @@ async def test_a_renewal_that_hangs_past_the_ttl_still_cancels_the_body_when_the
 
     with anyio.fail_after(5):
         async with open_locks(fake) as locks:
-            with pytest.raises(LockLostError, match="no renewal succeeded within its TTL"):
+            with pytest.raises(LockLostError, match="its TTL ran out without renewal"):
                 await _hold_forever(locks, anyio.Event(), ttl=0.3)
+            await fake.requested(LockOperationRequest, 3)
+            await wait_all_tasks_blocked()
 
-    assert server.operations == [_ACQUIRE, _RENEW]
+    # The renewal without an answer may have reached the server, which then keeps the lock for its TTL again.
+    assert (server.operations, server.holders, server.strays) == ([_ACQUIRE, _RENEW, _RELEASE], {}, [])
 
 
 async def test_a_lease_is_lost_when_the_server_keeps_refusing_renewals_until_its_ttl_runs_out() -> None:
@@ -117,7 +230,7 @@ async def test_a_lease_is_lost_when_the_server_keeps_refusing_renewals_until_its
 
     with anyio.fail_after(5):
         async with open_locks(fake, renew_every=0.01) as locks:
-            with pytest.raises(LockLostError, match="no renewal succeeded within its TTL"):
+            with pytest.raises(LockLostError, match="its TTL ran out without renewal"):
                 await _hold_forever(locks, anyio.Event(), ttl=0.3)
 
     assert (_operations(fake).count(_RENEW) > 1, server.strays) == (True, [])
@@ -125,9 +238,9 @@ async def test_a_lease_is_lost_when_the_server_keeps_refusing_renewals_until_its
 
 async def test_a_renewal_that_fails_without_an_answer_is_retried_and_keeps_the_lease() -> None:
     fake, server = connected()
-    failures: list[Response | UnavailableError] = [UnavailableError("no answer")]
+    failures: list[Response | UnansweredError] = [UnansweredError("no answer")]
 
-    async def flaky(request: LockOperationRequest) -> Response | UnavailableError:
+    async def flaky(request: LockOperationRequest) -> Response | UnansweredError:
         if request.lock_operation_enum is _RENEW and failures:
             return failures.pop()
         return await server.operate(request)
@@ -175,7 +288,7 @@ async def test_closing_locks_cancels_a_running_block_with_lock_lost_and_leaves_t
 
     with anyio.fail_after(5):
         async with (
-            fake.open(_unanswered) as rpc,
+            fake.open(unanswered) as rpc,
             anyio.create_task_group() as task_group,
             Locks(rpc, timeout=1.0, backoff=_FAST, renew_every=0.01) as locks,
         ):
@@ -253,10 +366,13 @@ async def test_leaving_by_an_exception_or_a_cancellation_returns_at_once_and_rel
 @pytest.mark.parametrize(
     ("result", "match"),
     [
-        pytest.param(LockResult(), r"^Lock k was lost before its release$", id="without-reason"),
+        pytest.param(
+            LockResult(), r"^Lock k was lost: the server did not hold it for this client at its release$", id="bare"
+        ),
         pytest.param(
             LockResult(error_message="Lock does not exist or already expired"),
-            r"^Lock k was lost before its release: Lock does not exist or already expired$",
+            r"^Lock k was lost: the server did not hold it for this client at its release: "
+            r"Lock does not exist or already expired$",
             id="with-reason",
         ),
     ],
@@ -281,11 +397,41 @@ async def test_a_release_that_the_server_refuses_raises_lock_lost(result: LockRe
     assert _operations(fake) == [_ACQUIRE, _RELEASE]
 
 
-async def test_a_release_without_an_answer_is_retried_in_the_background_on_its_session() -> None:
+async def test_a_release_that_the_server_refuses_raises_lock_lost_on_every_call_and_is_sent_once() -> None:
     fake, server = connected()
-    failures = [UnavailableError("no answer")]
 
-    async def flaky(request: LockOperationRequest) -> Response | UnavailableError:
+    async def refusing_release(request: LockOperationRequest) -> Response:
+        if request.lock_operation_enum is _RELEASE:
+            return LockOperationResponse(result=False, lock_result=LockResult(error_message="expired"))
+        return await server.operate(request)
+
+    fake.answer(LockOperationRequest, refusing_release)
+    errors: list[str] = []
+
+    with anyio.fail_after(5):
+        async with open_locks(fake) as locks:
+            lease = await locks.acquire("k", ttl=30.0)
+            for _ in range(3):
+                with pytest.raises(LockLostError) as raised:
+                    await lease.release()
+                errors.append(str(raised.value))
+            await wait_all_tasks_blocked()
+
+    assert errors == ["Lock k was lost: the server did not hold it for this client at its release: expired"] * 3
+    assert (lease.held, repr(lease), _operations(fake)) == (False, "Lease('k', lost)", [_ACQUIRE, _RELEASE])
+
+
+@pytest.mark.parametrize(
+    "failure",
+    # An error of the server, such as a Raft write that timed out, is as transient as no answer.
+    [UnansweredError("no answer"), ServerError("boom", code=500)],
+    ids=["unanswered", "server-error"],
+)
+async def test_a_release_that_fails_is_retried_in_the_background_on_its_session(failure: NacosError) -> None:
+    fake, server = connected()
+    failures = [failure]
+
+    async def flaky(request: LockOperationRequest) -> Response | NacosError:
         if request.lock_operation_enum is _RELEASE and failures:
             return failures.pop()
         return await server.operate(request)
@@ -327,36 +473,195 @@ async def test_a_background_release_still_pending_when_its_session_ends_is_dropp
     assert (server.operations, server.holders, server.strays) == ([_ACQUIRE, _RELEASE], {}, [])
 
 
-async def test_a_cleanup_beyond_the_bound_is_dropped() -> None:
-    fake = FakeRpc()
-    holdings = Holdings(fake, fake.connect(abilities=ABILITIES), backoff=_FAST, size=1)
+async def test_a_background_release_goes_on_for_the_ttl_after_the_last_renewal_sent() -> None:
+    fake, server = connected()
+    refused_until = 0.0
 
-    holdings.clean_up(_lock("k"), _RELEASE, math.inf)
-    holdings.clean_up(_lock("j"), _RELEASE, math.inf)
+    async def renewing_without_an_answer(request: LockOperationRequest) -> Response | NacosError:
+        # A renewal without an answer may have given the lock its TTL again, on the server alone.
+        if request.lock_operation_enum is _RENEW:
+            return UnansweredError("no answer")
+        if request.lock_operation_enum is _RELEASE and time.monotonic() < refused_until:
+            return ServerError("boom", code=500)
+        return await server.operate(request)
+
+    fake.answer(LockOperationRequest, renewing_without_an_answer)
+
     with anyio.fail_after(5):
-        async with fake.open(_unanswered), background(holdings.serve):
-            await fake.requested(LockOperationRequest)
-            await wait_all_tasks_blocked()
-            holdings.end("done")
-
-    assert [request.lock_instance for request in fake.sent_of(LockOperationRequest)] == [_lock("k")]
-
-
-async def test_a_cleanup_is_retried_until_its_deadline_and_the_next_one_goes_on() -> None:
-    fake = FakeRpc()
-    holdings = Holdings(fake, fake.connect(abilities=ABILITIES), backoff=_FAST)
-    fake.answer(LockOperationRequest, UnavailableError("no answer"))
-
-    holdings.clean_up(_lock("k"), _RELEASE, anyio.current_time() + 0.1)
-    holdings.clean_up(_lock("j"), _RELEASE, anyio.current_time())
-    with anyio.fail_after(5):
-        async with fake.open(_unanswered), background(holdings.serve):
-            while _lock("j") not in [request.lock_instance for request in fake.sent_of(LockOperationRequest)]:
+        async with open_locks(fake, renew_every=0.01) as locks:
+            lease = await locks.acquire("k", ttl=1.0)
+            # Until after the TTL of the acquisition ran out, and before that of the last renewal does.
+            refused_until = time.monotonic() + 1.2
+            await anyio.sleep(0.5)
+            await lease.release()
+            while server.holders:
                 await fake.requested(LockOperationRequest, len(fake.sent) + 1)
-            holdings.end("done")
+                await wait_all_tasks_blocked()
 
-    keys = [(request.lock_instance or LockInstance()).key for request in fake.sent_of(LockOperationRequest)]
-    assert (keys.count("k") > 1, keys[-1], len(keys) - keys.count("k")) == (True, "j", 1)
+    assert (_operations(fake).count(_RELEASE) > 2, server.strays) == (True, [])
+
+
+@pytest.mark.parametrize(
+    ("failure", "gave_up"),
+    [
+        (
+            UnansweredError("no answer"),
+            "Gave up trying to take back what the server may hold for owner {owner} of lock k (RELEASE), which the server keeps no longer",
+        ),
+        (
+            ServerError("boom", code=500),
+            "Could not take back what the server may hold for owner {owner} of lock k (RELEASE), "
+            "which the server keeps refusing; giving up: boom",
+        ),
+    ],
+    ids=["unanswered", "server-error"],
+)
+async def test_an_undoing_that_keeps_failing_is_retried_until_its_deadline_and_given_up_with_one_warning(
+    failure: NacosError, gave_up: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake, server = connected()
+
+    async def failing_release(request: LockOperationRequest) -> Response | NacosError:
+        return failure if request.lock_operation_enum is _RELEASE else await server.operate(request)
+
+    fake.answer(LockOperationRequest, failing_release)
+
+    with anyio.fail_after(5), caplog.at_level(logging.WARNING, logger="asyncnacos"):
+        async with open_locks(fake) as locks:
+            # The lock expires a fifth of a second after its acquisition was sent.
+            with suppress(LookupError):
+                async with locks.lock("k", ttl=0.2, renew=False):
+                    raise LookupError
+            await anyio.sleep(0.3)
+            tried = _operations(fake).count(_RELEASE)
+            await anyio.sleep(0.1)
+
+    assert (tried > 1, _operations(fake).count(_RELEASE)) == (True, tried)
+    warnings = [record.getMessage() for record in caplog.records if "retrying" not in record.getMessage()]
+    assert warnings == [gave_up.format(owner=_owner(fake))]
+
+
+async def test_an_undoing_that_gets_no_answer_keeps_no_other_one_waiting() -> None:
+    fake = FakeRpc(timeout=10.0)
+    server = FakeLockServer(fake)
+    fake.connect(abilities=ABILITIES)
+
+    async def hang_on_k(request: LockOperationRequest) -> Response:
+        if request.lock_operation_enum is _RELEASE and (request.lock_instance or LockInstance()).key == "k":
+            await anyio.sleep_forever()
+        return await server.operate(request)
+
+    fake.answer(LockOperationRequest, hang_on_k)
+    with anyio.fail_after(5):
+        async with open_locks(fake) as locks:
+            for key in ("k", "j"):
+                with suppress(LookupError):
+                    async with locks.lock(key, ttl=30.0):
+                        raise LookupError
+            await fake.requested(LockOperationRequest, 4)
+            await wait_all_tasks_blocked()
+            held = dict(server.holders)
+
+    assert list(held) == ["k"]
+    assert [
+        ((request.lock_instance or LockInstance()).key, request.lock_operation_enum)
+        for request in fake.sent_of(LockOperationRequest)[2:]
+    ] == [("k", _RELEASE), ("j", _RELEASE)]
+
+
+async def test_holdings_that_ended_undo_nothing_more_and_have_nothing_left_to_await() -> None:
+    fake = FakeRpc()
+    session = fake.connect(abilities=ABILITIES)
+    sent: list[Undo] = []
+
+    async def send(session: Session, undo: Undo, wanted: None) -> None:
+        sent.append(undo)
+
+    undoing: Reconciler[Undo, None] = Reconciler(send, {}, action="undo", release="undo", backoff=_FAST, refresh=False)
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(undoing.serve, session)
+            await wait_all_tasks_blocked()
+            holdings = Holdings(session, undoing)
+            holdings.end("done")
+            await holdings.undone(holdings.undo(_lock("k"), _RELEASE, anyio.current_time() + 60))
+            # Neither does a deadline that has passed.
+            live = Holdings(session, undoing)
+            await live.undone(live.undo(_lock("k"), _RELEASE, anyio.current_time()))
+            await wait_all_tasks_blocked()
+            tasks.cancel_scope.cancel()
+
+    assert sent == []
+
+
+async def test_a_release_that_the_server_refuses_is_given_up_after_its_time_while_the_others_go_on(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(reconcile, "RESYNC", 0.05)
+    fake, server = connected()
+
+    async def refuse_a(request: LockOperationRequest) -> Response | AuthError:
+        if request.lock_operation_enum is _RELEASE and (request.lock_instance or LockInstance()).key == "a":
+            return AuthError("no permission", code=403)
+        return await server.operate(request)
+
+    fake.answer(LockOperationRequest, refuse_a)
+    with anyio.fail_after(5), caplog.at_level(logging.WARNING, logger="asyncnacos"):
+        async with open_locks(fake) as locks:
+            for key in ("a", "b"):
+                with suppress(LookupError):
+                    async with locks.lock(key, ttl=1800.0):
+                        raise LookupError(key)
+            await anyio.sleep(0.1)
+            await wait_all_tasks_blocked()
+            tried = len(fake.sent)
+            await anyio.sleep(0.1)
+
+    sent = Counter(
+        (request.lock_operation_enum, (request.lock_instance or LockInstance()).key)
+        for request in fake.sent_of(LockOperationRequest)
+    )
+    assert (len(fake.sent), sent[_RELEASE, "a"] > 1, sent[_RELEASE, "b"]) == (tried, True, 1)
+    assert list(server.holders) == ["a"]
+    owner = _owner(fake)
+    assert [record.getMessage() for record in caplog.records] == [
+        f"Could not take back what the server may hold for owner {owner} of lock a (RELEASE); "
+        "retrying in 0.0 s: no permission",
+        f"Could not take back what the server may hold for owner {owner} of lock a (RELEASE), "
+        "which the server keeps refusing; giving up: no permission",
+    ]
+
+
+async def test_a_renewal_without_an_answer_until_the_ttl_runs_out_is_never_reported_as_recovered(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fake = FakeRpc(timeout=10.0)
+    server = FakeLockServer(fake)
+    fake.connect(abilities=ABILITIES)
+    renewals: list[LockOperationRequest] = []
+
+    async def fail_then_hang(request: LockOperationRequest) -> Response | NacosError:
+        if request.lock_operation_enum is not _RENEW:
+            return await server.operate(request)
+        renewals.append(request)
+        if len(renewals) == 1:
+            return ServerError("boom", code=500)
+        await anyio.sleep_forever()
+        raise AssertionError("unreachable")
+
+    fake.answer(LockOperationRequest, fail_then_hang)
+
+    with anyio.fail_after(5), caplog.at_level(logging.INFO, logger="asyncnacos"):
+        async with open_locks(fake, renew_every=0.01) as locks:
+            with pytest.raises(LockLostError, match="its TTL ran out without renewal"):
+                await _hold_forever(locks, anyio.Event(), ttl=0.3)
+            await wait_all_tasks_blocked()
+
+    # The renewal that the end of the TTL cut is a failure as the first one, whose repeats are not logged again.
+    assert (len(renewals), [record.getMessage().split(";")[0] for record in caplog.records]) == (
+        2,
+        ["Could not renew lock k", "Lost lock k: its TTL ran out without renewal"],
+    )
 
 
 _FAST = Backoff(initial=0.01, maximum=0.05)
@@ -364,10 +669,6 @@ _FAST = Backoff(initial=0.01, maximum=0.05)
 
 def _lock(key: str) -> LockInstance:
     return LockInstance(key=key, expired_time=30000, lock_type="NACOS_LOCK", owner="me")
-
-
-async def _unanswered(request: Request[Any]) -> Response | None:
-    return None
 
 
 def _operations(fake: FakeRpc) -> list[LockOperation | None]:

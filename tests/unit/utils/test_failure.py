@@ -36,6 +36,19 @@ async def test_an_action_warns_on_its_first_failure_only_until_the_task_recovers
     ]
 
 
+async def test_a_failure_of_the_system_such_as_a_full_disk_is_a_warning_without_traceback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger=_LOGGER)
+
+    report_failure(OSError(28, "No space left on device"), "save the snapshot of app.yaml")
+
+    records = [record for record in caplog.records if record.name == _LOGGER]
+    assert [(record.levelno, record.getMessage(), record.exc_info) for record in records] == [
+        (logging.WARNING, "Could not save the snapshot of app.yaml: [Errno 28] No space left on device", None)
+    ]
+
+
 async def test_a_bug_is_an_error_with_its_traceback_on_its_first_failure(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG, logger=_LOGGER)
     error = LookupError("bug")

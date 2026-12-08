@@ -1,9 +1,9 @@
 """FuzzyWatches, the one implementation of the fuzzy watches of the services, with their patterns and matches."""
 
 import logging
-from collections.abc import AsyncGenerator, AsyncIterator, Hashable, Iterable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Hashable, Iterable
 from contextlib import aclosing, asynccontextmanager
-from typing import Any, Generic, Literal, NoReturn, Protocol, TypeVar
+from typing import Any, Generic, Literal, Protocol, TypeVar
 
 import msgspec
 
@@ -166,65 +166,15 @@ class Dialect(Protocol[K, E_co]):
         ...
 
 
-class _Patterns(Generic[K, E]):
-    """The EntryLifecycle of the watched patterns: watched on the server from the first watch to the last."""
-
-    def __init__(self, rpc: Rpc, dialect: Dialect[K, E]) -> None:
-        self._rpc = rpc
-        self._dialect = dialect
-
-    def create(self, key: str) -> Matches[Matched[K]]:
-        return Matches()
-
-    async def open(self, key: str, value: Matches[Matched[K]]) -> None:
-        if not await self._supported():
-            raise UnsupportedError(_UNSUPPORTED)
-        await self._watch(key, value)
-
-    async def close(self, key: str, value: Matches[Matched[K]]) -> None:
-        if await self._supported():
-            await self._cancel(key)
-
-    async def sync(self, session: Session, key: str, value: Matches[Matched[K]] | None) -> None:
-        """Watch the pattern again on `session`, ending it if it cannot, or cancel it when released."""
-        if not session.abilities.get(FUZZY_WATCH, False):
-            if value is not None:
-                value.fail(UnsupportedError(_UNSUPPORTED))
-        elif value is None:
-            await self._cancel(key)
-        else:
-            await self._rewatch(key, value)
-
-    async def _supported(self) -> bool:
-        return (await self._rpc.abilities()).get(FUZZY_WATCH, False)
-
-    async def _rewatch(self, key: str, matches: Matches[Matched[K]]) -> None:
-        try:
-            await self._watch(key, matches)
-        except ServerError as exc:
-            if exc.code not in _OVER_LIMIT:
-                raise
-            _logger.warning("The server refused the fuzzy watch of %s again: %s", key, exc.message)
-            matches.fail(exc)
-
-    async def _watch(self, key: str, matches: Matches[Matched[K]]) -> None:
-        received = sorted(matched.raw for matched in matches.keys)
-        request = self._dialect.request(key, watch_type=_WATCH, received=received, initializing=not matches.initialized)
-        await self._rpc.request(request, resource=self._dialect.resource)
-
-    async def _cancel(self, key: str) -> None:
-        request = self._dialect.request(key, watch_type=_CANCEL_WATCH, received=None, initializing=False)
-        await self._rpc.request(request, resource=self._dialect.resource)
-
-
 class FuzzyWatches(Generic[K, E]):
     """The fuzzy watches of one service of a client.
 
     Watches of one pattern share one watch on the server, which the first of them starts and the last ends, and
-    which is watched again on each new session. The server sends the keys that match, then each key that starts
-    or stops matching; the keys it sent are sent back when watching again, so that it reports only the
-    difference. A session whose server cannot keep the watches ends them with UnsupportedError, and one whose
-    server refuses a watch again for too many patterns or keys ends it with that ServerError.
+    which is watched again on each new session and every `RESYNC` seconds; see Reconciler. The server sends the
+    keys that match, then each key that starts or stops matching; the keys it sent are sent back when watching
+    again, so that it reports only the difference. A session whose server cannot keep the watches ends them with
+    UnsupportedError, and one whose server refuses a watch for too many patterns or keys ends it with that
+    ServerError; a watch of the pattern that starts afterwards watches afresh, whatever became of the ended ones.
     """
 
     def __init__(
@@ -233,10 +183,9 @@ class FuzzyWatches(Generic[K, E]):
         dialect: Dialect[K, E],
         *,
         namespace: str,
-        action: str,
+        what: str,
         backoff: Backoff,
         timeout: float,
-        resync: float = 180.0,
     ) -> None:
         """Prepare to watch; nothing is sent until a watch starts.
 
@@ -244,16 +193,51 @@ class FuzzyWatches(Generic[K, E]):
             rpc: The transport.
             dialect: How the service spells its watches.
             namespace: The namespace of the client, whose patterns spell the empty one `public`.
-            action: What watching again does, for the log, completing "Could not ...".
+            what: What is watched, for the log, such as "fuzzy patterns".
             backoff: The delays between failed watches.
-            timeout: Seconds that the end of the last watch of a pattern waits for the server to cancel it.
-            resync: Seconds between renewals of every watched pattern.
+            timeout: Seconds that the first watch of a pattern waits for the server to watch it, and the end of
+                the last one for the server to cancel it.
         """
+        self._rpc = rpc
         self._dialect = dialect
         self._namespace = namespace
-        self._shared = SharedEntries(
-            _Patterns(rpc, dialect), action=action, backoff=backoff, resync=resync, timeout=timeout
+        # The EntryLifecycle of the watched patterns is the object itself, which ends the entries no session can keep.
+        self._shared: SharedEntries[str, Matches[Matched[K]]] = SharedEntries(
+            self, action=f"watch the {what}", release=f"stop watching the {what}", backoff=backoff, timeout=timeout
         )
+
+    def create(self, key: str) -> Matches[Matched[K]]:
+        """Return the matches of a new watch; see `EntryLifecycle.create`."""
+        return Matches()
+
+    async def open(self, key: str, value: Matches[Matched[K]], settled: Callable[[], Awaitable[None]]) -> None:
+        """Wait for a session to watch the pattern; see `EntryLifecycle.open`."""
+        await settled()
+
+    async def sync(self, session: Session, key: str, value: Matches[Matched[K]] | None) -> None:
+        """Watch the pattern on `session`, or cancel it when released; see `EntryLifecycle.sync`.
+
+        Raises:
+            UnsupportedError: The server of the session has no fuzzy watch, which ended the watch.
+            ServerError: The server refused the watch; for too many patterns or keys, which ended the watch.
+        """
+        supported = session.abilities.get(FUZZY_WATCH, False)
+        if value is None:
+            if supported:
+                await self._request(session, key, _CANCEL_WATCH, None, initializing=False)
+            return
+
+        try:
+            if not supported:
+                raise UnsupportedError(_UNSUPPORTED)
+            received = sorted(matched.raw for matched in value.keys)
+            await self._request(session, key, _WATCH, received, initializing=not value.initialized)
+        except (UnsupportedError, ServerError) as exc:
+            if isinstance(exc, UnsupportedError) or exc.code in _OVER_LIMIT:
+                # Retrying cannot help: its readers get the reason, and the session releases what it holds.
+                value.fail(exc)
+                self._shared.end(key, value, exc)
+            raise
 
     @asynccontextmanager
     async def watch_pattern(self, group: str, name: str) -> AsyncGenerator[AsyncIterator[E]]:
@@ -298,9 +282,9 @@ class FuzzyWatches(Generic[K, E]):
             else:
                 matches.update(added=[matched])
 
-    async def serve(self, session: Session) -> NoReturn:
+    async def serve(self, session: Session) -> None:
         """Watch the patterns on `session` until cancelled."""
-        return await self._shared.serve(session)
+        await self._shared.serve(session)
 
     def close(self) -> None:
         """End the iteration of every fuzzy watch, as the client closes."""
@@ -311,3 +295,9 @@ class FuzzyWatches(Generic[K, E]):
         async with aclosing(matches.events()) as events:
             async for kind, matched in events:
                 yield self._dialect.event(kind, matched.key)
+
+    async def _request(
+        self, session: Session, pattern: str, watch_type: str, received: list[str] | None, *, initializing: bool
+    ) -> None:
+        request = self._dialect.request(pattern, watch_type=watch_type, received=received, initializing=initializing)
+        await self._rpc.request(request, resource=self._dialect.resource, session=session)

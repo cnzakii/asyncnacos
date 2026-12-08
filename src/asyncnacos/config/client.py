@@ -84,7 +84,8 @@ class Configs:
             addition_map=addition,
         )
         try:
-            await self._rpc.request(request, resource=self._resource(draft.key))
+            # A compare-and-swap that a server handled would fail when sent again, for a write that succeeded.
+            await self._rpc.request(request, resource=self._resource(draft.key), idempotent=cas_md5 is None)
         except ServerError as exc:
             if cas_md5 is None or not exc.message.lower().startswith(_CAS_FAILED):
                 raise
@@ -161,31 +162,25 @@ class ConfigClient:
         async with AsyncExitStack() as stack:
             stack.enter_context(self._entry)
             stack.callback(setattr, self, "_open", None)
-            remote = await stack.enter_async_context(
-                open_remote("config", settings, handle=self._handle, labels=labels)
-            )
+            rpc = await stack.enter_async_context(open_remote("config", settings, handle=self._handle, labels=labels))
             local = await stack.enter_async_context(
                 LocalData[ConfigItem | None](settings.storage, type=ConfigItem | None, failover=failover_item)
             )
-            configs = Configs(
-                remote.rpc, local, namespace=settings.namespace, filters=self._filters, app_name=self._app_name
-            )
+            configs = Configs(rpc, local, namespace=settings.namespace, filters=self._filters, app_name=self._app_name)
             watches = Watches(
-                remote.rpc,
+                rpc,
                 local,
                 namespace=settings.namespace,
                 filters=self._filters,
                 backoff=settings.backoff,
                 timeout=settings.timeout,
             )
-            fuzzy = FuzzyWatches(
-                remote.rpc, namespace=settings.namespace, backoff=settings.backoff, timeout=settings.timeout
-            )
+            fuzzy = FuzzyWatches(rpc, namespace=settings.namespace, backoff=settings.backoff, timeout=settings.timeout)
             self._open = _Open(configs, watches, fuzzy)
             stack.callback(watches.close)
             stack.callback(fuzzy.close)
-            await stack.enter_async_context(background(each_session, remote.rpc, watches.serve))
-            await stack.enter_async_context(background(each_session, remote.rpc, fuzzy.serve))
+            await stack.enter_async_context(background(each_session, rpc, watches.serve))
+            await stack.enter_async_context(background(each_session, rpc, fuzzy.serve))
             await stack.enter_async_context(background(watches.follow_failover))
             self._stack = stack.pop_all()
         return self
@@ -230,6 +225,9 @@ class ConfigClient:
         The server may acknowledge the write before `get` and `watch` can see it, by some tens to hundreds of
         milliseconds, so a read right after a publish may still return the previous content.
 
+        A publish that the connection fails on is sent again within the timeout, except one with `cas_md5`: the
+        server may have written it, and would then refuse it the second time.
+
         Args:
             data_id: The data id: letters, digits and `_-.:`.
             content: The content, which must not be blank.
@@ -241,7 +239,9 @@ class ConfigClient:
         Raises:
             ValueError: `data_id`, `group` or `content` is invalid.
             ConflictError: The stored content no longer has the MD5 `cas_md5`.
-            UnavailableError: No server answered.
+            UnavailableError: No server answered. With `cas_md5`, as UnansweredError when the connection failed
+                after the publish was sent: the outcome is then unknown, and reading the configuration tells
+                whether it was written.
             AuthError: The server refused the permission.
             ServerError: The server answered with another failure.
         """
@@ -274,8 +274,9 @@ class ConfigClient:
         None while the configuration does not exist. Failover data of the key wins over the server; a change to
         it is seen within 5 seconds, and deleting it returns the iteration to the server value, or keeps the
         failover value until the server has sent one. A reader that falls behind skips to the latest value.
-        Watches of one key share one listen on the server, which leaving the last of them normally stops. The
-        iteration ends when the client closes.
+        Watches of one key share one listen on the server, which the first of them waits for on entering, with
+        its first read, and which leaving the last of them normally stops. The iteration ends when the client
+        closes.
 
         Args:
             data_id: The data id.
@@ -283,9 +284,11 @@ class ConfigClient:
 
         Raises:
             ValueError: `data_id` or `group` is invalid, on calling.
-            UnavailableError: On entering, no server answered and there is no snapshot of the key.
+            UnavailableError: On entering, no server answered within the timeout and there is no snapshot of the
+                key.
             AuthError: On entering, the server refused the permission, whether or not there is a snapshot.
-            ServerError: On entering, the server answered with another failure and there is no snapshot of the key.
+            ServerError: On entering, the server refused to listen to the key or to read it, and there is no
+                snapshot of the key.
         """
         return self._opened.watches.watch(_key(data_id, group))
 
@@ -299,7 +302,8 @@ class ConfigClient:
         reader that falls behind gets at most one pending event per key, and none for a key that came and went
         meanwhile. Watches of one pattern share one watch on the server, which is watched again after each
         reconnection. It needs a Nacos 3 server; the iteration ends when the client closes, and raises when the
-        client reconnects to a server that cannot keep the watch.
+        client reconnects to a server that cannot keep the watch, which a watch started afterwards does not
+        inherit.
 
         Args:
             data_id_pattern: The pattern of the data ids.

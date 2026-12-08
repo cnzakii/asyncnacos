@@ -4,7 +4,7 @@ import asyncio
 import signal
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterator
-from concurrent.futures import Future
+from concurrent.futures import CancelledError, Future
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, ExitStack, contextmanager, suppress
 from functools import partial
 from types import FrameType, TracebackType
@@ -68,8 +68,10 @@ class _Waits:
         Raises:
             KeyboardInterrupt: Ctrl+C was pressed while the outermost block waited.
         """
+        # A Ctrl+C between installing or restoring the handler and the list change leaves this handler in place.
+        handlers = (signal.default_int_handler, self._interrupt)
         if threading.current_thread() is not threading.main_thread() or (
-            not self._cancels and signal.getsignal(signal.SIGINT) is not signal.default_int_handler
+            not self._cancels and signal.getsignal(signal.SIGINT) not in handlers
         ):
             yield
             return
@@ -134,11 +136,9 @@ class _Bridge(AbstractContextManager[T], Generic[T]):
     """An async context manager that one task of the event loop enters and leaves for a blocking `with`."""
 
     _done: Future[bool | None]
-    _left: anyio.Event
-    _stepping: anyio.Lock
-    _step: anyio.CancelScope
 
     def __init__(self, opened: "_Open", context: AbstractAsyncContextManager[T], *, name: str) -> None:
+        """Bridge `context`; called in the event loop, where the events and scopes of a bridge are made."""
         self._portal = opened.portal
         self._exits = opened.exits
         self._loop = opened.loop
@@ -146,16 +146,25 @@ class _Bridge(AbstractContextManager[T], Generic[T]):
         self._name = name
         self._entered: Future[T] = Future()
         self._leaving: _ExcInfo = (None, None, None)
+        self._left = anyio.Event()
+        self._stepping = anyio.Lock()
+        self._step = anyio.CancelScope()
+        # Encloses the scopes of the context, so that cancelling it cancels the context as a cancelled block would.
+        self._scope = anyio.CancelScope()
 
     def __enter__(self) -> T:
         self._done = self._portal.start_task_soon(self._host)
         try:
-            with _WAITS.wait(self._loop, self._done.cancel):
+            with _WAITS.wait(self._loop, self._interrupt):
                 return _result(self._entered)
-        finally:
-            # The caller was interrupted, as by KeyboardInterrupt; that stops the entering too.
-            if not self._entered.done():
-                self._done.cancel()
+        except BaseException:
+            # The caller was interrupted, as by KeyboardInterrupt, perhaps after the context was entered, as by an
+            # answer that nothing could cancel: no block will leave it, so it leaves as an interrupted block does.
+            if not self._entered.done() or self._entered.exception() is None:
+                with _WAITS.wait(self._loop, self._done.cancel), suppress(Exception):
+                    self._portal.call(self._interrupt)
+                    _result(self._done)
+            raise
 
     def __exit__(
         self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
@@ -165,7 +174,11 @@ class _Bridge(AbstractContextManager[T], Generic[T]):
             # Closing the client ended the wait of the task before stopping the portal, which then refuses the call.
             with suppress(RuntimeError):
                 self._portal.call(self._left.set)
-            return _result(self._done)
+            try:
+                return _result(self._done)
+            except CancelledError:
+                # Closing the client stopped the portal while the context left; it left as a cancelled block does.
+                raise RuntimeError(f"{self._name} closed") from None
 
     async def step(self, values: AsyncIterator[Any]) -> Any:
         """Return the next value of `values`, an iterator that the context yielded, in the event loop.
@@ -178,41 +191,42 @@ class _Bridge(AbstractContextManager[T], Generic[T]):
                 return await anext(values)
         raise StopAsyncIteration
 
+    def _interrupt(self) -> None:
+        """Stop the entering, or leave the context as an interrupted block does; called in the event loop."""
+        self._scope.cancel()
+        self._left.set()
+
     async def _host(self) -> bool | None:
-        left = self._left = anyio.Event()
-        self._stepping = anyio.Lock()
-        self._step = anyio.CancelScope()
-        # Encloses the scopes of the context, so that cancelling it cancels the context as a cancelled block would.
-        with anyio.CancelScope() as scope:
+        with self._scope:
             try:
                 value = await self._context.__aenter__()
             except anyio.get_cancelled_exc_class():
-                # Only closing the client cancels the entering while its caller waits.
+                # Closing the client, or an interrupt of the caller, cancels the entering.
                 self._entered.set_exception(RuntimeError(f"{self._name} closed"))
                 raise
             except BaseException as exc:
                 self._entered.set_exception(exc)
                 raise
             self._entered.set_result(value)
-            await self._exits.wait(left)
+            await self._exits.wait(self._left)
             # A step that an interrupted call left running ends first, since an async generator that runs cannot
             # close; the wait is shielded from a cancellation that the context called for its own block.
             self._step.cancel()
             with anyio.CancelScope(shield=True):
                 await self._stepping.acquire()
             try:
-                return await self._leave(scope)
+                return await self._leave()
             finally:
                 self._stepping.release()
         return None
 
-    async def _leave(self, scope: anyio.CancelScope) -> bool | None:
+    async def _leave(self) -> bool | None:
         exc = self._leaving[1]
-        if exc is None or isinstance(exc, Exception):
+        if not self._scope.cancel_called and (exc is None or isinstance(exc, Exception)):
             return await self._context.__aexit__(*self._leaving)
         # An interrupt of the blocking block, such as KeyboardInterrupt, would stop the event loop if it were raised
         # in it; the context is cancelled instead, as asyncio.run cancels its main task on Ctrl+C.
-        scope.cancel()
+        self._scope.cancel()
         try:
             await anyio.lowlevel.checkpoint()
         except anyio.get_cancelled_exc_class() as cancelled:
@@ -266,7 +280,8 @@ class Portal:
                 stack.callback(portal.call, portal.stop, True)
                 opened = _Open(portal, portal.call(_Exits), portal.call(asyncio.get_running_loop))
                 stack.callback(portal.call, opened.exits.close)
-            stack.enter_context(_Bridge(opened, self._client, name=self._name))
+                bridge = portal.call(partial(_Bridge, opened, self._client, name=self._name))
+            stack.enter_context(bridge)
             self._open = opened
             stack.callback(setattr, self, "_open", None)
             self._stack = stack.pop_all()
@@ -280,7 +295,11 @@ class Portal:
             self._stack.__exit__(exc_type, exc, traceback)
 
     def call(self, func: Callable[P, Awaitable[T]], /, *args: P.args, **kwargs: P.kwargs) -> T:
-        """Run a coroutine function in the event loop and return its result."""
+        """Run a coroutine function in the event loop and return its result.
+
+        Raises:
+            RuntimeError: The client closed before the call ended.
+        """
         return self._submit(self._opened, partial(func, *args, **kwargs))
 
     def run(self, func: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T:
@@ -293,10 +312,11 @@ class Portal:
         """Make an async context manager in the event loop now, and return a blocking one that holds it open.
 
         An exception of the blocking block reaches the async context manager as it is, and leaves the blocking
-        one unwrapped; an interrupt, such as KeyboardInterrupt, cancels the async context manager instead.
+        one unwrapped; an interrupt, such as KeyboardInterrupt, cancels the async context manager instead, also
+        one that arrives while it is entered: the entering stops, or what was entered meanwhile is left again.
         Entering raises RuntimeError when the client closes before the async context manager is entered.
         """
-        return self._bridge(func, *args, **kwargs)
+        return self._bridge(self._opened, func, *args, **kwargs)
 
     def iterate(
         self, func: Callable[P, AbstractAsyncContextManager[AsyncIterator[T]]], /, *args: P.args, **kwargs: P.kwargs
@@ -304,9 +324,11 @@ class Portal:
         """Like `enter`, for an async context manager that yields an async iterator.
 
         The blocking context manager yields a plain iterator, each step of which blocks until the async iterator
-        yields; it ends when the async iterator ends.
+        yields; it ends when the async iterator ends, and when the client closes, also while the body of the
+        iteration runs in another thread.
         """
-        return self._iterating(self._bridge(func, *args, **kwargs))
+        opened = self._opened
+        return self._iterating(opened, self._bridge(opened, func, *args, **kwargs))
 
     @property
     def _opened(self) -> _Open:
@@ -315,32 +337,45 @@ class Portal:
             raise RuntimeError(f"{self._name} works only inside its with block")
         return self._open
 
-    @staticmethod
-    def _submit(opened: _Open, func: Callable[[], Any]) -> Any:
+    def _submit(self, opened: _Open, func: Callable[[], Any]) -> Any:
         future = opened.portal.start_task_soon(func)
         try:
             with _WAITS.wait(opened.loop, future.cancel):
                 return _result(future)
+        except CancelledError:
+            # Closing the client stopped the portal, which cancelled the call; an interrupt raises instead.
+            raise RuntimeError(f"{self._name} closed") from None
         finally:
             # The caller was interrupted, as by KeyboardInterrupt; that cancels the call too.
             future.cancel()
 
     def _bridge(
-        self, func: Callable[P, AbstractAsyncContextManager[T]], /, *args: P.args, **kwargs: P.kwargs
+        self,
+        opened: _Open,
+        func: Callable[P, AbstractAsyncContextManager[T]],
+        /,
+        *args: P.args,
+        **kwargs: P.kwargs,
     ) -> _Bridge[T]:
-        opened = self._opened
-        return _Bridge(opened, self.run(func, *args, **kwargs), name=self._name)
+        return self._submit(opened, lambda: _Bridge(opened, func(*args, **kwargs), name=self._name))
 
     @contextmanager
-    def _iterating(self, bridge: _Bridge[AsyncIterator[T]]) -> Generator[Iterator[T]]:
+    def _iterating(self, opened: _Open, bridge: _Bridge[AsyncIterator[T]]) -> Generator[Iterator[T]]:
         with bridge as values:
-            yield self._each(bridge, values)
+            yield self._each(opened, bridge, values)
 
-    def _each(self, bridge: _Bridge[AsyncIterator[T]], values: AsyncIterator[T]) -> Iterator[T]:
+    def _each(self, opened: _Open, bridge: _Bridge[AsyncIterator[T]], values: AsyncIterator[T]) -> Iterator[T]:
         while True:
+            _check_thread(self._name)
             try:
-                value = self.call(bridge.step, values)
+                value = self._submit(opened, partial(bridge.step, values))
             except StopAsyncIteration:
+                return
+            except (RuntimeError, CancelledError):
+                # Closing the client stops the portal, which then refuses the step or cancels it: the iteration
+                # ends, as one that waits for a value does.
+                if self._open is opened:
+                    raise
                 return
             yield value
 

@@ -16,7 +16,13 @@ from asyncnacos.config import ConfigClient, ConfigDraft, ConfigFilter, ConfigIte
 from asyncnacos.config.client import Configs
 from asyncnacos.config.listen import failover_item, local_key
 from asyncnacos.core.local import LocalData
-from asyncnacos.exceptions import AuthError, ConflictError, ServerError, UnavailableError
+from asyncnacos.exceptions import (
+    AuthError,
+    ConflictError,
+    ServerError,
+    UnansweredError,
+    UnavailableError,
+)
 from asyncnacos.protocol import Resource, Response
 from asyncnacos.protocol.messages.config import (
     ConfigBatchListenRequest,
@@ -32,11 +38,12 @@ from asyncnacos.protocol.messages.config import (
     ConfigFuzzyWatchSyncRequest,
     ConfigFuzzyWatchSyncResponse,
     ConfigPublishRequest,
+    ConfigPublishResponse,
     ConfigQueryRequest,
     ConfigQueryResponse,
     ConfigRemoveRequest,
 )
-from asyncnacos.protocol.messages.connection import HealthCheckRequest
+from asyncnacos.protocol.messages.connection import ErrorResponse, HealthCheckRequest
 from asyncnacos.protocol.messages.naming import NotifySubscriberRequest
 
 pytestmark = pytest.mark.anyio
@@ -221,6 +228,54 @@ async def test_publish_raises_server_error_for_another_failure(cas_md5: str | No
             await configs.publish(ConfigDraft(data_id="d", group="g", content="x"), cas_md5=cas_md5)
 
     assert type(caught.value) is ServerError
+
+
+async def test_only_a_publish_without_cas_md5_may_be_sent_again_by_the_transport() -> None:
+    fake = FakeRpc()
+    fake.connect()
+
+    async with _configs(fake) as configs:
+        await configs.publish(ConfigDraft(data_id="d", group="g", content="x"), cas_md5="abc")
+        await configs.publish(ConfigDraft(data_id="d", group="g", content="y"), cas_md5=None)
+
+    assert [item.idempotent for item in fake.sent] == [False, True]
+
+
+@pytest.mark.parametrize("cas_md5", ["abc", None], ids=["cas", "plain"])
+async def test_a_publish_whose_connection_is_lost_after_the_server_wrote_it_is_sent_again_only_without_cas_md5(
+    nacos: FakeNacos, cas_md5: str | None
+) -> None:
+    written: list[str] = []
+
+    async def publish(request: ConfigPublishRequest, headers: object) -> Response:
+        if request.cas_md5 is not None and written:
+            # The content that the first request wrote no longer has the MD5 that the second one compares.
+            return ErrorResponse(
+                result_code=500, error_code=500, message="Cas publish fail, server md5 may have changed."
+            )
+        written.append(request.content or "")
+        if len(written) == 1:
+            nacos.connections[0].drop()
+            await anyio.sleep_forever()
+        return ConfigPublishResponse()
+
+    nacos.handle(ConfigPublishRequest, publish)
+    failure: UnavailableError | None = None
+
+    with anyio.fail_after(5):
+        async with ConfigClient(**client_args(nacos)) as config:
+            try:
+                await config.publish("d", "new", group="g", cas_md5=cas_md5)
+            except UnavailableError as exc:
+                failure = exc
+
+    if cas_md5 is None:
+        assert (failure, written) == (None, ["new", "new"])
+    else:
+        # Neither ConflictError, for a write that succeeded, nor a second write.
+        assert isinstance(failure, UnansweredError)
+        assert "may have handled it" in failure.message
+        assert written == ["new"]
 
 
 async def test_remove_sends_the_key() -> None:

@@ -77,6 +77,29 @@ class _Client:
         await anyio.sleep_forever()
         yield
 
+    @asynccontextmanager
+    async def granted_late(self, entering: threading.Event, left: list[BaseException | None]) -> AsyncGenerator[None]:
+        """Set `entering`, enter 0.5 seconds later whatever cancels it, and add to `left` what the block ended by."""
+        entering.set()
+        with anyio.CancelScope(shield=True):
+            await anyio.sleep(0.5)
+        try:
+            yield
+        except BaseException as exc:
+            left.append(exc)
+            raise
+        left.append(None)
+
+    @asynccontextmanager
+    async def failing(self) -> AsyncGenerator[AsyncIterator[int]]:
+        """Yield an iterator whose first step raises RuntimeError."""
+
+        async def values() -> AsyncGenerator[int]:
+            raise RuntimeError("mine")
+            yield 0
+
+        yield values()
+
 
 def test_leaving_stops_the_event_loop_thread_after_leaving_the_client_in_it() -> None:
     client = _Client()
@@ -164,6 +187,39 @@ def test_an_iteration_in_another_thread_ends_when_the_client_closes() -> None:
         following.result(timeout=5)
 
     assert seen == [0]
+
+
+def test_an_iteration_whose_body_runs_while_the_client_closes_ends_at_its_next_step() -> None:
+    client = _Client()
+    got_value, closed = threading.Event(), threading.Event()
+    seen: list[int] = []
+
+    def follow(portal: Portal) -> None:
+        with portal.iterate(client.watch) as values:
+            for value in values:
+                seen.append(value)
+                got_value.set()
+                assert closed.wait(5)
+
+    with ThreadPoolExecutor(1) as executor:
+        with Portal(client, name="Test") as portal:
+            following = executor.submit(follow, portal)
+            assert got_value.wait(5)
+        closed.set()
+        following.result(timeout=5)
+
+    assert seen == [0]
+
+
+def test_a_runtime_error_of_an_iteration_reaches_the_caller_while_the_client_is_open() -> None:
+    client = _Client()
+
+    with Portal(client, name="Test") as portal, portal.iterate(client.failing) as values:
+        with pytest.raises(RuntimeError, match="mine"):
+            next(values)
+        after = portal.call(client.echo, 1)
+
+    assert after == 1
 
 
 def test_leaving_does_not_wait_for_a_context_that_another_thread_still_holds_open() -> None:
@@ -322,6 +378,43 @@ def test_ctrl_c_while_an_iteration_waits_cancels_its_context_and_leaves_the_clie
     assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
 
 
+@_POSIX_ONLY
+@pytest.mark.usefixtures("python_sigint")
+def test_ctrl_c_while_a_context_is_entered_past_cancelling_leaves_it_as_an_interrupted_block_does() -> None:
+    client = _Client()
+    entering = threading.Event()
+    left: list[BaseException | None] = []
+
+    with Portal(client, name="Test") as portal:
+        sender = _interrupt_when(entering)
+        # The context is entered all the same, as a lock that the server grants meanwhile.
+        with pytest.raises(KeyboardInterrupt), portal.enter(client.granted_late, entering, left):
+            raise AssertionError("the block ran")
+        sender.join()
+        ended = [type(exc) for exc in left]
+        after = portal.call(client.echo, 1)
+
+    # The context has left before KeyboardInterrupt reaches the caller, not when the client closes.
+    assert (ended, after) == ([asyncio.CancelledError], 1)
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+@_POSIX_ONLY
+@pytest.mark.usefixtures("python_sigint")
+def test_ctrl_c_while_a_context_is_entering_stops_the_entering() -> None:
+    client = _Client()
+    entering = threading.Event()
+
+    with Portal(client, name="Test") as portal:
+        sender = _interrupt_when(entering)
+        with pytest.raises(KeyboardInterrupt), portal.enter(client.stuck, entering):
+            raise AssertionError("the block ran")
+        sender.join()
+        after = portal.call(client.echo, 1)
+
+    assert after == 1
+
+
 class _SlowToLeave(_Client):
     """A client that takes 3 seconds to leave, whatever cancels it."""
 
@@ -376,6 +469,37 @@ def test_a_sigint_handler_of_the_caller_stays_in_charge() -> None:
 
 @pytest.mark.usefixtures("python_sigint")
 def test_ctrl_c_during_a_wait_without_a_cancellation_is_raised_when_the_wait_ends() -> None:
+    waited: list[str] = []
+
+    def wait() -> None:
+        with _WAITS.wait():
+            signal.raise_signal(signal.SIGINT)
+            waited.append("after the signal")
+
+    with pytest.raises(KeyboardInterrupt):
+        wait()
+
+    assert (waited, signal.getsignal(signal.SIGINT) is signal.default_int_handler) == (["after the signal"], True)
+
+
+def test_a_call_that_the_closing_client_cuts_in_another_thread_raises_runtime_error() -> None:
+    client = _Client()
+    started, cancelled = threading.Event(), threading.Event()
+
+    with ThreadPoolExecutor(1) as executor:
+        with Portal(client, name="Test") as portal:
+            call = executor.submit(portal.call, client.hang, started, cancelled)
+            assert started.wait(5)
+        with pytest.raises(RuntimeError, match=r"^Test closed$"):
+            call.result(timeout=5)
+
+    assert cancelled.is_set()
+
+
+@pytest.mark.usefixtures("python_sigint")
+def test_a_ctrl_c_handler_left_behind_by_an_interrupt_still_defers_the_next_wait() -> None:
+    # As after a Ctrl+C between restoring the handler and the end of the last wait.
+    signal.signal(signal.SIGINT, _WAITS._interrupt)
     waited: list[str] = []
 
     def wait() -> None:

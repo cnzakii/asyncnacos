@@ -26,7 +26,8 @@ class Backoff(msgspec.Struct, frozen=True, kw_only=True):
     def __post_init__(self) -> None:
         if not 0 < self.initial <= self.maximum:
             raise ValueError("Backoff needs 0 < initial <= maximum")
-        if self.multiplier < 1:
+        # Written so that NaN, which compares false with every number, is refused too.
+        if not self.multiplier >= 1:
             raise ValueError("Backoff needs multiplier >= 1")
         if not 0 <= self.jitter < 1:
             raise ValueError("Backoff needs 0 <= jitter < 1")

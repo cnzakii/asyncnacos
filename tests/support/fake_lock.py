@@ -33,6 +33,7 @@ class FakeLockServer:
     """Locks that a FakeRpc grants, queues and releases as a Nacos 3.3 server does.
 
     A lock has at most one owner, and belongs with its waiters to the session that sent their acquisition.
+    It is not reentrant: an owner that asks again for the lock that it holds is queued behind itself.
     An acquisition with a wait time joins the queue of the lock, or keeps the place of an owner already in it,
     and keeps the owner there for that wait time; a retry renews nothing. A waiter whose wait time ran out is
     dropped once it reaches the head. While the queue is not empty, only its head acquires, by a retry. A release

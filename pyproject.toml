@@ -29,7 +29,7 @@ classifiers = [
 ]
 # An upper bound only where the next major or minor release may break what is used.
 dependencies = [
-    # move_on_at(), which the lock renewal uses, arrived in 4.15.
+    # move_on_at(), which the lock client uses, arrived in 4.15.
     "anyio>=4.15,<5",
     "grpcio>=1.75.1,<2",
     "httpx>=0.27,<1",
@@ -56,7 +56,7 @@ lint = [
     "pre-commit>=4.6,<5",
     "ruff>=0.17,<0.18",
 ]
-test = ["pytest>=9.1,<10", "pytest-cov>=7,<8"]
+test = ["hypothesis>=6.150,<7", "pytest>=9.1,<10", "pytest-cov>=7,<8"]
 type = ["ty==0.0.104", "types-protobuf>=5.27"]
 
 [tool.hatch.build.targets.wheel]

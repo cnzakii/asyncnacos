@@ -73,7 +73,10 @@ class SyncConfigClient:
         type: str | None = None,
         cas_md5: str | None = None,
     ) -> None:
-        """Create or replace a configuration; see `asyncnacos.config.ConfigClient.publish`."""
+        """Create or replace a configuration; see `asyncnacos.config.ConfigClient.publish`.
+
+        As there, a publish with `cas_md5` that raises UnansweredError may have been written all the same.
+        """
         self._portal.call(self._client.publish, data_id, content, group=group, type=type, cas_md5=cas_md5)
 
     def remove(self, data_id: str, *, group: str = DEFAULT_GROUP) -> None:

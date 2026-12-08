@@ -1,11 +1,9 @@
 """Registrations, the ephemeral instances that the open `register` blocks keep on the server."""
 
 import logging
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Iterable, Sequence
 from contextlib import asynccontextmanager
-from typing import Any, NoReturn
-
-import anyio
+from typing import Any, cast
 
 from asyncnacos.core.reconcile import Reconciler
 from asyncnacos.exceptions import NacosError
@@ -42,11 +40,15 @@ class Registrations:
     """The ephemeral instances of the open `register` blocks of a client, kept on every session.
 
     A connection holds one registration per service, which each register request replaces whole and a
-    deregister request removes whatever instance it names. So the server is always sent the union of the
-    instances of the open blocks of a service: one instance as a register request, several as a batch, none as
-    a deregistration. Instances are told apart by address, port and cluster, as the server does; of two
-    descriptions of one instance, the block opened later wins. Each new session is sent the union of every
-    service again, because a new connection holds nothing.
+    deregister request removes whatever instance it names. So the client wants of each service the union of the
+    instances of its open blocks, which a Reconciler alone sends: one instance as a register request, several as
+    a batch, none as a deregistration. Instances are told apart by address, port and cluster, as the server does;
+    of two descriptions of one instance, the block opened later wins. Each new session is sent the union of
+    every service again, because a new connection holds nothing, and a request that failed may still reach the
+    server after the ones that followed it, so its service is sent the union once more `RESYNC` seconds later;
+    see Reconciler. Otherwise a registration is sent only when it changes, because the server pushes the service
+    to all of its subscribers each time, even when nothing changed, as the 3.3.1 server shows; see
+    alibaba/nacos@3.3.1:naming/src/main/java/com/alibaba/nacos/naming/core/v2/index/ClientServiceIndexesManager.java:136
     """
 
     def __init__(self, rpc: Rpc, *, namespace: str, backoff: Backoff, timeout: float) -> None:
@@ -56,57 +58,38 @@ class Registrations:
             rpc: The transport.
             namespace: The namespace of the requests, `public` for the public one.
             backoff: The delays between failed registrations in the background.
-            timeout: Seconds that leaving a block normally waits for the server to take the new union.
+            timeout: Seconds that entering a block, and leaving it normally, wait for the server to take the new
+                union.
         """
         self._rpc = rpc
         self._namespace = namespace
         self._timeout = timeout
-        self._blocks: dict[ServiceKey, list[tuple[Instance, ...]]] = {}
+        # The instances of each open block, in the order the blocks opened, under a handle of its own: two blocks
+        # may register equal instances.
+        self._blocks: dict[ServiceKey, dict[object, tuple[Instance, ...]]] = {}
         self._wanted: dict[ServiceKey, tuple[Instance, ...]] = {}
-        # An instance the server may hold of each service; a deregistration has to name one.
-        self._named: dict[ServiceKey, Instance] = {}
-        self._reconciler = Reconciler(self._sync, self._wanted, action="register the instances", backoff=backoff)
+        self._reconciler = Reconciler(
+            self._sync,
+            self._wanted,
+            action="register the instances",
+            release="deregister the instances",
+            backoff=backoff,
+            refresh=False,
+        )
 
     @asynccontextmanager
     async def register(self, key: ServiceKey, instances: tuple[Instance, ...]) -> AsyncGenerator[None]:
         """Keep `instances` registered while the block runs; see `NamingClient.register`."""
-        self._add(key, instances)
+        block = self._add(key, instances)
         try:
-            async with self._reconciler.locked(key):
-                await self._send(key)
+            await self._reconciler.settled(key, self._timeout)
             yield
         except BaseException:
-            self._remove(key, instances)
-            self._reconciler.mark(key)
+            self._remove(key, block)
             raise
-        self._remove(key, instances)
-        await self._update(key)
-
-    async def serve(self, session: Session) -> NoReturn:
-        """Register the instances of every service on `session`, then each change, until cancelled."""
-        return await self._reconciler.serve(session)
-
-    def _add(self, key: ServiceKey, instances: tuple[Instance, ...]) -> None:
-        self._blocks.setdefault(key, []).append(instances)
-        self._named[key] = instances[0]
-        self._wanted[key] = _union(self._blocks[key])
-
-    def _remove(self, key: ServiceKey, instances: tuple[Instance, ...]) -> None:
-        blocks = self._blocks[key]
-        blocks.remove(instances)
-        if blocks:
-            self._wanted[key] = _union(blocks)
-        else:
-            del self._blocks[key]
-            del self._wanted[key]
-
-    async def _update(self, key: ServiceKey) -> None:
-        sent = False
+        self._remove(key, block)
         try:
-            with anyio.move_on_after(self._timeout):
-                async with self._reconciler.locked(key):
-                    await self._send(key)
-                sent = True
+            await self._reconciler.settled(key, self._timeout)
         except NacosError as exc:
             _logger.warning(
                 "Could not update the instances of %s in group %s; retrying in the background: %s",
@@ -114,29 +97,43 @@ class Registrations:
                 key.group,
                 exc.message,
             )
-        finally:
-            if not sent:
-                self._reconciler.mark(key)
+
+    async def serve(self, session: Session) -> None:
+        """Register the instances of every service on `session`, then each change, until cancelled."""
+        await self._reconciler.serve(session)
+
+    def _add(self, key: ServiceKey, instances: tuple[Instance, ...]) -> object:
+        """Count a block that registers `instances` in, and return the handle that counts it out."""
+        block = object()
+        self._blocks.setdefault(key, {})[block] = instances
+        self._wanted[key] = _union(self._blocks[key].values())
+        self._reconciler.mark(key)
+        return block
+
+    def _remove(self, key: ServiceKey, block: object) -> None:
+        blocks = self._blocks[key]
+        del blocks[block]
+        if blocks:
+            self._wanted[key] = _union(blocks.values())
+        else:
+            del self._blocks[key]
+            del self._wanted[key]
+        self._reconciler.mark(key)
 
     async def _sync(self, session: Session, key: ServiceKey, instances: tuple[Instance, ...] | None) -> None:
-        await self._send(key)
+        """Send the union of the open blocks of `key` on `session`.
 
-    async def _send(self, key: ServiceKey) -> None:
-        """Send the union of the open blocks of `key`, which the caller holds the lock of."""
-        instances = self._wanted.get(key, ())
-        named = self._named.get(key)
-        if named is None:
-            return
-
+        A deregistration has to name an instance, whichever: one of the union sent last.
+        """
+        # The session is asked to deregister only a service that it was sent, which the reconciler remembers.
+        held = instances or cast("tuple[Instance, ...]", self._reconciler.last(key))
         resource = Resource(module="naming", namespace=self._namespace, group=key.group, name=key.service)
-        request = self._request(key, instances or (named,), register=bool(instances))
-        await self._rpc.request(request, resource=resource)
-        if instances:
+        request = self._request(key, held if instances else held[:1], register=instances is not None)
+        await self._rpc.request(request, resource=resource, session=session)
+        if instances is None:
+            _logger.debug("Deregistered the instances of %s in group %s", key.service, key.group)
+        else:
             _logger.debug("Registered %d instances of %s in group %s", len(instances), key.service, key.group)
-            return
-        _logger.debug("Deregistered the instances of %s in group %s", key.service, key.group)
-        if key not in self._wanted:
-            del self._named[key]
 
     def _request(self, key: ServiceKey, instances: Sequence[Instance], *, register: bool) -> Request[Any]:
         if len(instances) > 1:
@@ -156,6 +153,6 @@ class Registrations:
         )
 
 
-def _union(blocks: Sequence[tuple[Instance, ...]]) -> tuple[Instance, ...]:
+def _union(blocks: Iterable[tuple[Instance, ...]]) -> tuple[Instance, ...]:
     union = {(instance.ip, instance.port, instance.cluster): instance for block in blocks for instance in block}
     return tuple(union.values())

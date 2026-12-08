@@ -1,4 +1,5 @@
 import gc
+import threading
 import weakref
 from collections.abc import Mapping
 from contextlib import AbstractAsyncContextManager
@@ -12,7 +13,7 @@ from support.helpers import unanswered
 from support.tasks import library_tasks
 
 from asyncnacos import __version__
-from asyncnacos.exceptions import NacosError, ProtocolError, UnavailableError
+from asyncnacos.exceptions import NacosError, ProtocolError, UnansweredError, UnavailableError
 from asyncnacos.protocol import Request, Response, encode
 from asyncnacos.protocol.messages.config import ConfigChangeNotifyRequest, ConfigChangeNotifyResponse
 from asyncnacos.protocol.messages.connection import (
@@ -27,6 +28,7 @@ from asyncnacos.protocol.messages.connection import (
     ServerCheckRequest,
 )
 from asyncnacos.protocol.payload import encode_payload
+from asyncnacos.transport.grpc import connection as connection_module
 from asyncnacos.transport.grpc.connection import Connection, ConnectionSettings, open_connection
 from asyncnacos.transport.rpc import PushHandler
 from asyncnacos.transport.tls import TLS
@@ -124,6 +126,26 @@ async def test_wait_closed_returns_when_the_server_ends_the_stream(nacos: FakeNa
             await connection.wait_closed()
 
 
+async def test_a_resolver_that_hangs_fails_the_handshake_within_the_timeout(
+    nacos: FakeNacos, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    released = threading.Event()
+
+    def hang(target: object) -> str:
+        released.wait(10)
+        return "127.0.0.1"
+
+    monkeypatch.setattr(connection_module, "_local_ip", hang)
+    try:
+        with anyio.fail_after(5), pytest.raises(UnavailableError, match=r"did not resolve within 1\.0 s"):
+            async with _open(nacos):
+                raise AssertionError
+    finally:
+        released.set()
+
+    assert nacos.connections == ()
+
+
 async def test_a_refused_server_check_fails_the_handshake_and_leaves_no_task(nacos: FakeNacos) -> None:
     nacos.refuse = True
 
@@ -157,7 +179,7 @@ async def test_a_call_cut_by_the_closing_channel_raises_unavailable(nacos: FakeN
             await received.wait()
 
     assert [(type(failure), failure.message) for failure in failures] == [
-        (UnavailableError, f"HealthCheckRequest to {nacos.address} failed: the connection closed")
+        (UnansweredError, f"HealthCheckRequest to {nacos.address} failed: the connection closed")
     ]
 
 

@@ -64,12 +64,20 @@ class Rpc(Protocol):
         headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
         session: Session | None = None,
+        idempotent: bool = True,
     ) -> R:
         """Send a request, signed for `resource`, and return its successful response.
 
-        Without `session`, the request waits for a session and is retried on transport failures and on a connection
-        the server no longer knows, which is replaced first, all within the timeout. With `session`, it goes on that
-        session alone and is never retried, so that a successful answer certainly came on it.
+        Without `session`, the request waits for a session and is sent again, all within the timeout, when the
+        transport fails and when the server no longer knows the connection, which is replaced first. A server that
+        no longer knows the connection has not handled the request, but one that the transport failed on may have,
+        so a request that is not `idempotent` is not sent again after a transport failure. With `session`, the
+        request goes on that session alone and is never sent again, so that a successful answer certainly came on
+        it.
+
+        The exception tells what became of the request, and every caller decides by it alone: an answer is
+        returned; AuthError, ServerError and ProtocolError say that the server answered and refused; UnavailableError
+        raised as itself says that the server did nothing; UnansweredError says that the outcome is unknown.
 
         Args:
             message: The request.
@@ -78,6 +86,9 @@ class Rpc(Protocol):
                 signer replaces one of the same name.
             timeout: Seconds for the whole request, retries included; None uses the timeout of the transport.
             session: The session to send the request on, one that `sessions` yielded; None for any session.
+            idempotent: Whether a server that handles the request twice ends as if it handled it once, with the
+                same answer. False is for a request whose second handling fails or does harm, such as a
+                compare-and-swap.
 
         Returns:
             The response, of the type the request names.
@@ -85,9 +96,12 @@ class Rpc(Protocol):
         Raises:
             AuthError: The server refused the permission (error code 403).
             ServerError: The server answered with another failure; `code` holds its error code.
-            UnavailableError: No session answered within the timeout, or the transport is closed. With `session`, also
-                at once when that session closed before the answer or failed in transport, or the server no
-                longer knows it, which closes it.
+            UnavailableError: The server did nothing: no session was ready within the timeout, or the transport is
+                closed. With `session`, at once when that session had closed or its server no longer knows it,
+                which closes it: such a session is over.
+            UnansweredError: The request was sent and its outcome is unknown: no answer came within the timeout,
+                or the session closed before the answer. Without `idempotent`, at once when the transport failed
+                after the request was sent.
             ProtocolError: The server answered with a message of another type.
         """
         ...

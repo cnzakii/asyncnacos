@@ -30,8 +30,8 @@ with an async API and a blocking one.
 - **Service discovery**: register ephemeral or persistent instances; list
   instances and services; pick one healthy instance by weight; subscribe to
   changes, or watch which services match a pattern.
-- **Distributed locks**: wait for a lock or try it without waiting; the client
-  renews the lock while you hold it.
+- **Distributed locks**: wait for a lock or try it without waiting, for a
+  block or until you release it; the client renews the lock while you hold it.
 - **Failover**: after a reconnection the client restores its registrations,
   subscriptions and watches; snapshots answer reads when no server does, and
   failover files override what the server says.
@@ -100,8 +100,11 @@ raises `UnsupportedError` there.
 
 ## Connecting
 
-All clients take the same arguments; `asyncnacos.ClientArgs` describes each
-of them. Creating a client only checks them, and nothing connects until the
+All clients take the same arguments to reach the servers, which
+`asyncnacos.ConnectionArgs` describes. `ConfigClient` and `NamingClient` also
+take `namespace` and `storage`, see `asyncnacos.ClientArgs`; `LockClient` takes
+neither, since the server names locks by their key alone, across namespaces.
+Creating a client only checks the arguments, and nothing connects until the
 client is entered.
 
 ```python
@@ -122,9 +125,13 @@ config = ConfigClient(
 - `servers` lists `host:port` addresses of the HTTP port; the client reaches
   gRPC on that port plus 1000, or plus `grpc_port_offset`. Pass an
   `AddressServer` instead to read the list from an address server.
+- `namespace` is the namespace id of the configurations or services; leave it
+  out for the public one.
 - `auth` takes `PasswordAuth` for a Nacos user, which logs in and renews its
   token, or `AccessKeyAuth` for an access key pair that signs each request.
 - `tls` enables TLS on gRPC, with the CA, client certificate and key you give.
+  It does not apply to an `AddressServer`: one behind a private CA takes
+  `http=HttpxTransport(tls=TLS(ca="ca.pem"))`.
 
 ## Configuration
 
@@ -150,7 +157,9 @@ await config.remove("app.yaml")
 ```
 
 The server may acknowledge a publish some tens to hundreds of milliseconds
-before a read sees it.
+before a read sees it. A publish with `cas_md5` whose connection fails raises
+`UnansweredError` without being sent again, because the server may have
+written it; read the configuration to find out.
 
 ### Watch
 
@@ -270,7 +279,6 @@ pattern, as for configuration.
 Locks need Nacos 3.3.
 
 ```python
-from asyncnacos import LockLostError
 from asyncnacos.lock import LockClient
 
 async with LockClient(servers=["127.0.0.1:8848"]) as locks:
@@ -291,6 +299,23 @@ While the block runs, the client renews the lock. If the lock is lost, as when
 the connection drops, the body is cancelled at its next `await` and the block
 raises `LockLostError`. Nacos gives no fencing token, so writes that two
 holders must never both make need a version check of their own.
+
+When holding the lock does not fit one block, acquire a lease and release it
+yourself. The client renews it in the background until then:
+
+```python
+lease = await locks.acquire("leader", ttl=30, timeout=10)  # or try_acquire
+try:
+    while lease.held:
+        await lead_for_a_while()
+finally:
+    await lease.release()  # LockLostError if the lock was lost meanwhile
+```
+
+Nothing is cancelled when such a lease is lost: `lease.held` turns false, so
+check it before each step that needs the lock. The blocking API cannot cancel
+a body either, so check `lease.held` there in a `with locks.lock(...)` block
+too.
 
 ## Local snapshots and failover
 
@@ -315,10 +340,12 @@ its block raises `RuntimeError`. Everything else derives from `NacosError`:
 | Exception          | Raised when                                                     |
 | ------------------ | --------------------------------------------------------------- |
 | `UnavailableError` | No server answered within the timeout.                          |
+| `UnansweredError`  | A request was sent and got no answer, so the server may have    |
+|                    | handled it; an `UnavailableError`.                              |
 | `AuthError`        | Login failed, or the server refused the credentials or access.  |
 | `ServerError`      | The server answered a request with another failure.             |
 | `ConflictError`    | A compare-and-swap publish found other content.                 |
-| `LockLostError`    | A lock was lost while its block ran; a `ConflictError`.         |
+| `LockLostError`    | A lock was lost before its release; a `ConflictError`.          |
 | `UnsupportedError` | The server lacks a feature, such as fuzzy watch on Nacos 2.     |
 | `ProtocolError`    | The server sent a message the client cannot decode.             |
 
@@ -341,8 +368,10 @@ with SyncConfigClient(servers=["127.0.0.1:8848"]) as config:
             reload(item.content)
 
 with SyncLockClient(servers=["127.0.0.1:8848"]) as locks:
-    with locks.lock("daily-report", timeout=10):
-        build_report()
+    with locks.lock("daily-report", timeout=10) as lease:
+        report = build_report()
+        if lease.held:  # a blocking body is not cancelled when the lock is lost
+            publish(report)
 ```
 
 ## Contributing

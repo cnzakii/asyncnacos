@@ -59,8 +59,9 @@ It also runs the unit tests with the lowest dependency versions that
 - Protocol and behavior follow official Nacos, its server and official clients
   at their latest release; link the upstream source or document a change
   relies on. The API follows ordinary Python practice.
-- Anything that holds state on the server or runs in the background is an
-  `async with` block, and server pushes are read with `async for`. A failed
+- Anything that holds state on the server or runs in the background belongs
+  to an `async with` block, its own or the client's, and server pushes are
+  read with `async for`. A failed
   call or block raises; background work that retries logs its failures, and
   what it cannot recover from, such as a lost lock, still raises.
 - Ruff and ty check the code; public APIs have Google-style docstrings that
@@ -69,6 +70,12 @@ It also runs the unit tests with the lowest dependency versions that
   `tests/support`; they wait on events, never on sleeps. Test what a docstring
   or the protocol promises, and delete code that no test can reach rather than
   testing around it. CI fails below the coverage floor in `pyproject.toml`.
+- Hypothesis tests state what holds for every input (`test_*_properties.py`) or for every sequence of
+  operations on a state machine (`test_*_states.py`), and try the same few examples on every run;
+  `HYPOTHESIS_PROFILE=long uv run pytest -k "properties or states"` searches far longer, with new examples
+  each time. `tests/model` checks a model of the lock protocol against the rules of the server, exhaustively
+  with `ASYNCNACOS_MODEL_EXHAUSTIVE=1`. A counterexample that shows a bug is kept as a test, marked
+  `xfail(strict=True)` with the bug as its reason, until the bug is fixed.
 - Before 1.0, a wrong design is replaced, not kept beside its replacement.
 
 ## Pull requests

@@ -69,8 +69,12 @@ def test_lock_excludes_other_owners_on_nacos_3_3_and_is_unsupported_before(
                 pass
             return
         with first.lock(name, timeout=10) as lease, second.try_lock(name) as refused:
-            pass
+            held = lease.held
         with second.try_lock(name) as granted:
             pass
+        acquired = first.acquire(name, timeout=10)
+        kept = (acquired.held, second.try_acquire(name))
+        acquired.release()
 
-    assert (lease.key, refused, granted is not None) == (name, None, True)
+    assert (lease.key, held, lease.held, refused, granted is not None) == (name, True, False, None, True)
+    assert (kept, acquired.held) == ((True, None), False)

@@ -37,7 +37,9 @@ class Storage(Protocol):
     async def save_snapshot(self, key: StorageKey, data: bytes) -> None:
         """Replace the snapshot of `key` with `data`, the JSON of a value, atomically.
 
-        A failure to write is logged as a warning, never raised.
+        Raises:
+            OSError: The write failed, which leaves the previous snapshot. The client logs the failure and saves
+                the next value of the key again, even an equal one.
         """
         ...
 

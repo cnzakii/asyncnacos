@@ -11,11 +11,13 @@ from support.helpers import FAST, unanswered
 from support.memory_storage import MemoryStorage
 from support.tasks import library_tasks, wait_all_tasks_blocked
 
+from asyncnacos.core import reconcile
 from asyncnacos.core.local import LocalData
 from asyncnacos.core.sessions import each_session
-from asyncnacos.exceptions import AuthError, ServerError, UnavailableError
+from asyncnacos.exceptions import AuthError, NacosError, ServerError, UnavailableError
 from asyncnacos.naming.models import ServiceInfo, ServiceInstance, ServiceKey
 from asyncnacos.naming.subscriptions import Subscriptions, failover_info, local_key, query, select
+from asyncnacos.protocol import Response
 from asyncnacos.protocol.messages import naming as wire
 
 pytestmark = pytest.mark.anyio
@@ -98,6 +100,30 @@ async def test_a_push_older_than_the_value_held_is_dropped() -> None:
     assert _ips(latest) == ["10.0.0.2"]
 
 
+async def test_the_stamps_of_a_new_session_are_compared_with_its_own_first_value_alone() -> None:
+    fake = FakeRpc()
+    server = FakeNamingServer(fake)
+    server.services[("g", "orders")] = [_A]
+    server.last_ref_time = 1_000_000
+    fake.connect()
+
+    with anyio.fail_after(5):
+        async with _subscriptions(fake) as subscriptions, subscriptions.subscribe(_KEY, (), None) as infos:
+            await anext(infos)
+            # The client moves to a server whose clock is 5 seconds behind, where another instance serves.
+            server.services[("g", "orders")] = [_B]
+            server.last_ref_time = 995_000
+            fake.connect()
+            moved = await anext(infos)
+            subscriptions.pushed(_push(last_ref_time=995_100))
+            emptied = await anext(infos)
+            subscriptions.pushed(_push(_B, last_ref_time=995_050))
+            subscriptions.pushed(_push(_A, last_ref_time=995_200))
+            latest = await anext(infos)
+
+    assert (_ips(moved), _ips(emptied), _ips(latest)) == (["10.0.0.2"], [], ["10.0.0.1"])
+
+
 async def test_a_push_that_beats_the_subscribe_response_is_kept() -> None:
     fake = FakeRpc()
     server = FakeNamingServer(fake)
@@ -138,6 +164,23 @@ async def test_a_push_never_waits_for_the_disk() -> None:
     assert (_ips(pushed), _ips(saving)) == (["10.0.0.1"], ["10.0.0.1"])
 
 
+async def test_a_value_that_differs_only_in_its_server_stamp_is_not_saved_again() -> None:
+    fake = FakeRpc()
+    FakeNamingServer(fake)
+    storage = MemoryStorage()
+    fake.connect()
+
+    with anyio.fail_after(5):
+        async with _subscriptions(fake, storage) as subscriptions, subscriptions.subscribe(_KEY, (), None) as infos:
+            await anext(infos)
+            # The server stamps every answer and push with its current time, as each resync gets.
+            for stamp in (2, 3, 4):
+                subscriptions.pushed(_push(_A, last_ref_time=stamp))
+                await wait_all_tasks_blocked()
+
+    assert [_ips(msgspec.json.decode(data, type=ServiceInfo)) for _, data in storage.saved] == [[], ["10.0.0.1"]]
+
+
 async def test_subscriptions_of_one_service_share_one_subscription_and_the_last_exit_unsubscribes() -> None:
     fake = FakeRpc()
     server = FakeNamingServer(fake)
@@ -170,6 +213,47 @@ async def test_a_cancelled_subscription_is_unsubscribed_in_the_background() -> N
             after = server.subscribed["session-1"]
 
     assert after == set()
+
+
+async def test_an_unsubscription_that_the_server_applies_after_a_new_subscription_is_corrected_by_the_resync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(reconcile, "RESYNC", 0.05)
+    fake = FakeRpc(timeout=0.05)
+    server = FakeNamingServer(fake)
+    fake.connect()
+    lost: list[wire.SubscribeServiceRequest] = []
+    unsubscribed_late, corrected = anyio.Event(), anyio.Event()
+
+    async def subscribe(request: wire.SubscribeServiceRequest) -> Response | NacosError:
+        if not request.subscribe and not lost:
+            # The server takes longer to unsubscribe than the client waits for it.
+            lost.append(request)
+            await anyio.sleep_forever()
+        response = await server._subscribe(request)
+        if request.subscribe and unsubscribed_late.is_set():
+            corrected.set()
+        elif request.subscribe and lost:
+            # The first subscription after the lost request: the server now gets to that request.
+            await server._subscribe(lost[0])
+            unsubscribed_late.set()
+        return response
+
+    fake.answer(wire.SubscribeServiceRequest, subscribe)
+
+    with anyio.fail_after(5):
+        async with _subscriptions(fake) as subscriptions:
+            async with subscriptions.subscribe(_KEY, (), None):
+                pass
+            # The lost unsubscription, then the one of the reconciler, which the server applies.
+            await fake.requested(wire.SubscribeServiceRequest, 3)
+            await wait_all_tasks_blocked()
+            async with subscriptions.subscribe(_KEY, (), None):
+                without_pushes = server.subscribed["session-1"].copy()
+                await corrected.wait()
+                after = server.subscribed["session-1"].copy()
+
+    assert (without_pushes, after) == (set(), {("g", "orders")})
 
 
 async def test_a_new_session_subscribes_again_and_takes_the_value() -> None:

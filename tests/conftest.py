@@ -1,12 +1,29 @@
 """Fixtures shared by the tests."""
 
 import asyncio
+import os
 import sys
 from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
+from hypothesis import HealthCheck, settings
 from support.fake_nacos import FakeNacos
+
+# The property tests try the same examples on every run, so that CI never fails on an example it did not fail on
+# before. HYPOTHESIS_PROFILE=long searches much longer, with new examples each time.
+settings.register_profile(
+    "default",
+    max_examples=30,
+    derandomize=True,
+    database=None,
+    deadline=None,
+    suppress_health_check=[HealthCheck.too_slow],
+)
+settings.register_profile(
+    "long", parent=settings.get_profile("default"), max_examples=3000, derandomize=False, database=None
+)
+settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "default"))
 
 _Base = asyncio.ProactorEventLoop if sys.platform == "win32" else asyncio.SelectorEventLoop
 

@@ -89,7 +89,8 @@ class _Login:
             try:
                 return await self._login(server)
             except (ServerError, UnavailableError) as exc:
-                report_failure(exc, f"log in to {server}; trying the next server")
+                # Not through the failure policy, whose recovery a later success of the calling task would report.
+                _logger.warning("Could not log in to %s; trying the next server: %s", server, exc.message)
                 if isinstance(exc, ServerError):
                     failure = exc
         raise failure

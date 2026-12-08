@@ -7,6 +7,7 @@ __all__ = [
     "NacosError",
     "ProtocolError",
     "ServerError",
+    "UnansweredError",
     "UnavailableError",
     "UnsupportedError",
 ]
@@ -44,7 +45,12 @@ class LockLostError(ConflictError):
 
 
 class UnavailableError(NacosError):
-    """No server answered within the timeout, or the server list could not be obtained."""
+    """No server took the request: none was connected within the timeout, the server list could not be obtained, or
+    the client closed. Raised as itself, it says that the server did nothing; see UnansweredError for the rest."""
+
+
+class UnansweredError(UnavailableError):
+    """A request was sent and no answer came, by a timeout or a lost connection: the server may have handled it."""
 
 
 class UnsupportedError(NacosError):

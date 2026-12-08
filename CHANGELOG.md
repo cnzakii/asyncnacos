@@ -16,11 +16,24 @@ User-visible changes to asyncnacos are recorded here.
 - `LockClient`: distributed locks that renew themselves while their block runs
   and cancel it when the lock is lost, including when the connection that holds
   it closes; `timeout` limits the wait for a lock, and `renew=False` holds a
-  lock for a fixed TTL. Locks need Nacos 3.3 or later and raise
+  lock for a fixed TTL. `acquire` and `try_acquire` return a lease without a
+  block, which the client renews until `Lease.release`; `Lease.held` says
+  whether the lock is still held. Locks need Nacos 3.3 or later and raise
   `UnsupportedError` on older servers.
 - `asyncnacos.sync`: `SyncConfigClient`, `SyncNamingClient` and
   `SyncLockClient`, blocking clients with the same shape. Ctrl+C during a
   blocking call cancels it and raises `KeyboardInterrupt`.
+- `ConnectionArgs`, the arguments every client takes; `ClientArgs` adds
+  `namespace` and `storage` for `ConfigClient` and `NamingClient`.
 - Username and password or access-key authentication, static server lists or
   an address server, TLS, local snapshots and failover files.
+- Recovery from a server that does not answer: watches, subscriptions,
+  registrations and fuzzy watches are restored after each reconnection and
+  corrected within 3 minutes after a request that failed or timed out; one
+  that the server refuses is retried apart from the others, and given up with
+  a warning after 3 minutes. A request for a lock whose outcome is unknown is
+  undone in the background, so no lock is left held by nobody.
+- `UnansweredError`, an `UnavailableError` for a request that was sent and got
+  no answer, so that the server may have handled it; `publish` with `cas_md5`
+  raises it rather than sending the request again.
 - Support for Nacos 2.3 to 2.5 and 3.0 to 3.3 on CPython 3.11 to 3.14.

@@ -2,12 +2,12 @@
 
 import hashlib
 import logging
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import aclosing, asynccontextmanager
 from functools import partial
 from typing import NoReturn
 
-from asyncnacos.core.failover import Followed, close_all, follow_failover
+from asyncnacos.core.failover import Followed, close_all, follow_failover, server_value
 from asyncnacos.core.local import LocalData
 from asyncnacos.core.shared import SharedEntries
 from asyncnacos.exceptions import ServerError
@@ -58,7 +58,9 @@ def read(item: ConfigItem | None, filters: Sequence[ConfigFilter]) -> ConfigItem
     return item
 
 
-async def query(rpc: Rpc, namespace: str, key: ConfigKey, *, notify: bool) -> ConfigItem | None:
+async def query(
+    rpc: Rpc, namespace: str, key: ConfigKey, *, notify: bool, session: Session | None = None
+) -> ConfigItem | None:
     """Read a configuration from the server, unfiltered; None when it does not exist.
 
     Args:
@@ -66,6 +68,7 @@ async def query(rpc: Rpc, namespace: str, key: ConfigKey, *, notify: bool) -> Co
         namespace: The namespace of the client.
         key: The configuration.
         notify: Whether a push of the server caused the read, which the server is told.
+        session: The session to read on alone, or None for any; see `Rpc.request`.
 
     Raises:
         UnavailableError: No server answered.
@@ -75,7 +78,8 @@ async def query(rpc: Rpc, namespace: str, key: ConfigKey, *, notify: bool) -> Co
     request = ConfigQueryRequest(data_id=key.data_id, group=key.group, tenant=namespace)
     resource = Resource(module="config", namespace=namespace, group=key.group, name=key.data_id)
     try:
-        response = await rpc.request(request, resource=resource, headers={"notify": "true" if notify else "false"})
+        headers = {"notify": "true" if notify else "false"}
+        response = await rpc.request(request, resource=resource, headers=headers, session=session)
     except ServerError as exc:
         if exc.code == _NOT_FOUND:
             return None
@@ -92,79 +96,18 @@ async def query(rpc: Rpc, namespace: str, key: ConfigKey, *, notify: bool) -> Co
     )
 
 
-class _Listening:
-    """The EntryLifecycle of the watched configurations: read on the first watch, listened to on every session."""
-
-    def __init__(
-        self, rpc: Rpc, local: LocalData[ConfigItem | None], *, namespace: str, filters: Sequence[ConfigFilter]
-    ) -> None:
-        self._rpc = rpc
-        self._local = local
-        self._namespace = namespace
-        self._filters = filters
-
-    def create(self, key: ConfigKey) -> _Watched:
-        return Followed(None, partial(read, filters=self._filters))
-
-    async def open(self, key: ConfigKey, value: _Watched) -> None:
-        stored = local_key(self._namespace, key)
-        value.failover = await self._local.failover(stored)
-        if value.failover is None:
-            value.take(await self._local.fetch(stored, partial(query, self._rpc, self._namespace, key, notify=False)))
-        value.publish()
-
-    async def close(self, key: ConfigKey, value: _Watched) -> None:
-        await self._listen(False, [(key, "")])
-
-    async def check(self, session: Session, values: Mapping[ConfigKey, _Watched | None]) -> list[ConfigKey]:
-        """Stop listening to the keys no longer watched, listen to the others, and return those to refresh.
-
-        Those are the keys that the server says changed and those whose server value the client does not know,
-        such as one that a watch started on failover data.
-        """
-        released = [(key, "") for key, watched in values.items() if watched is None]
-        watched = {key: value for key, value in values.items() if value is not None}
-        for batch in _batches(released):
-            await self._listen(False, batch)
-        refresh = {key: None for key, value in watched.items() if not value.known}
-        for batch in _batches([(key, _held_md5(value)) for key, value in watched.items()]):
-            response = await self._listen(True, batch)
-            for changed in response.changed_configs:
-                key = ConfigKey(data_id=changed.data_id or "", group=changed.group or "")
-                if key in watched:
-                    refresh[key] = None
-        return list(refresh)
-
-    async def sync(self, session: Session, key: ConfigKey, value: _Watched | None) -> None:
-        """Read a watched configuration that `check` returned again, or stop listening to it once unwatched."""
-        if value is None:
-            await self._listen(False, [(key, "")])
-            return
-
-        item = await query(self._rpc, self._namespace, key, notify=True)
-        self._local.remember(local_key(self._namespace, key), item)
-        _logger.debug("The configuration %s of group %s changed", key.data_id, key.group)
-        value.take(item)
-
-    async def _listen(self, listen: bool, keys: Sequence[tuple[ConfigKey, str]]) -> ConfigChangeBatchListenResponse:
-        contexts = [
-            ConfigListenContext(group=key.group, md5=md5, data_id=key.data_id, tenant=self._namespace)
-            for key, md5 in keys
-        ]
-        request = ConfigBatchListenRequest(listen=listen, config_listen_contexts=contexts)
-        return await self._rpc.request(request, resource=_LISTEN)
-
-
 class Watches:
     """The watched configurations of a client.
 
-    Watches of one key share one entry, which is read when the first watch starts, as `ConfigClient.get` reads,
-    and listened to on the server by batches of at most 3000 keys. A change push, the start of a watch and each
-    new session have the key checked; every `resync` seconds, all of them are. Each key that the server says
-    changed is read again on its own, so that one that cannot be read keeps no other from its watches. The
-    failover data of every watched key is read again every `failover_interval` seconds, whether a server is
-    connected or not, and wins over the server while it exists; once it is deleted, the watches go back to the
-    server value, or keep the failover value until the server has sent one.
+    Watches of one key share one entry, which every session reads and listens to; see Reconciler. A key is read
+    on its own, then listened to with the MD5 that was read, so that one that cannot be read or listened to keeps
+    no other from its watches; the first watch of a key waits for both. A change push and each new session have
+    the key compared with the server, as has every `RESYNC` seconds: the keys that are due together are listened
+    to by batches of at most 3000, each with the MD5 that the client holds, and those that the server says changed
+    are read again. A batch that the server refuses is split down to the key it refuses. The failover data of
+    every watched key is read again every `failover_interval` seconds, whether a server is connected or not, and
+    wins over the server while it exists; once it is deleted, the watches go back to the server value, or keep
+    the failover value until the server has sent one.
     """
 
     def __init__(
@@ -176,7 +119,6 @@ class Watches:
         filters: Sequence[ConfigFilter],
         backoff: Backoff,
         timeout: float,
-        resync: float = 180.0,
         failover_interval: float = 5.0,
     ) -> None:
         """Prepare to watch; nothing is sent until a watch starts.
@@ -187,28 +129,86 @@ class Watches:
             namespace: The namespace of the client.
             filters: Applied in reverse order to what watches read.
             backoff: The delays between failed listens.
-            timeout: Seconds that the end of the last watch of a key waits for the server to stop listening.
-            resync: Seconds between listens to every watched key.
+            timeout: Seconds that the first watch of a key waits for its first read and its listen, and the end
+                of the last one for the server to stop listening.
             failover_interval: Seconds between reads of the failover data of the watched keys.
         """
+        self._rpc = rpc
         self._local = local
         self._namespace = namespace
+        self._filters = filters
         self._failover_interval = failover_interval
-        listening = _Listening(rpc, local, namespace=namespace, filters=filters)
-        self._shared = SharedEntries(
-            listening,
+        # The EntryLifecycle of the watched configurations is the object itself.
+        self._shared: SharedEntries[ConfigKey, _Watched] = SharedEntries(
+            self,
             action="listen to the watched configurations",
+            release="stop listening to the configurations",
             backoff=backoff,
-            resync=resync,
             timeout=timeout,
-            check=listening.check,
+            check=self._compare,
         )
+
+    def create(self, key: ConfigKey) -> _Watched:
+        """Return what the watches of a key read; see `EntryLifecycle.create`."""
+        return Followed(None, partial(read, filters=self._filters))
+
+    async def open(self, key: ConfigKey, value: _Watched, settled: Callable[[], Awaitable[None]]) -> None:
+        """Give the first watch of a key its failover value, else the server value or the snapshot."""
+        stored = local_key(self._namespace, key)
+        value.failover = await self._local.failover(stored)
+        if value.failover is None:
+            value.take(await self._local.fetch(stored, partial(server_value, value, settled)))
+        value.publish()
+
+    async def sync(self, session: Session, key: ConfigKey, value: _Watched | None) -> None:
+        """Read a watched configuration and listen to it with what was read, or stop listening once unwatched.
+
+        The official client listens again likewise after it read a change, which tells the server the MD5 it
+        holds; see alibaba/nacos@3.3.1:client/src/main/java/com/alibaba/nacos/client/config/impl/ClientWorker.java:1119
+        """
+        if value is None:
+            await self._listen(session, False, [(key, "")])
+            return
+
+        # The first read of a watch is no answer to a change, as in the official client; see
+        # alibaba/nacos@3.3.1:client/src/main/java/com/alibaba/nacos/client/config/impl/ClientWorker.java:1201
+        item = await query(self._rpc, self._namespace, key, notify=value.known, session=session)
+        self._local.remember(local_key(self._namespace, key), item)
+        _logger.debug("The configuration %s of group %s changed", key.data_id, key.group)
+        value.take(item)
+        if (await self._listen(session, True, [(key, _held_md5(value))])).changed_configs:
+            # It changed again between the read and the listen, which no push tells.
+            self._shared.mark(key)
+
+    async def _compare(self, session: Session, values: Mapping[ConfigKey, _Watched]) -> list[ConfigKey]:
+        """Listen to the watched keys with the MD5 held of each, and return those to read: the `Check` of the keys.
+
+        Those are the keys that the server says changed, and those whose server value the client does not know,
+        such as one that a watch started on failover data, which have no MD5 to listen with yet.
+        """
+        refresh = {key: None for key, value in values.items() if not value.known}
+        for batch in _batches([(key, _held_md5(value)) for key, value in values.items() if value.known]):
+            response = await self._listen(session, True, batch)
+            for changed in response.changed_configs:
+                key = ConfigKey(data_id=changed.data_id or "", group=changed.group or "")
+                if key in values:
+                    refresh[key] = None
+        return list(refresh)
+
+    async def _listen(
+        self, session: Session, listen: bool, keys: Sequence[tuple[ConfigKey, str]]
+    ) -> ConfigChangeBatchListenResponse:
+        contexts = [
+            ConfigListenContext(group=key.group, md5=md5, data_id=key.data_id, tenant=self._namespace)
+            for key, md5 in keys
+        ]
+        request = ConfigBatchListenRequest(listen=listen, config_listen_contexts=contexts)
+        return await self._rpc.request(request, resource=_LISTEN, session=session)
 
     @asynccontextmanager
     async def watch(self, key: ConfigKey) -> AsyncGenerator[AsyncIterator[ConfigItem | None]]:
         """Follow `key` while the block runs; see `ConfigClient.watch`."""
         async with self._shared.join(key) as watched, aclosing(aiter(watched.values)) as values:
-            self._shared.mark(key)
             yield values
 
     def changed(self, key: ConfigKey) -> None:
@@ -216,9 +216,9 @@ class Watches:
         if key in self._shared:
             self._shared.mark(key)
 
-    async def serve(self, session: Session) -> NoReturn:
+    async def serve(self, session: Session) -> None:
         """Listen to the watched keys on `session` until cancelled."""
-        return await self._shared.serve(session)
+        await self._shared.serve(session)
 
     async def follow_failover(self) -> NoReturn:
         """Read the failover data of the watched keys every `failover_interval` seconds until cancelled."""

@@ -1,0 +1,245 @@
+"""Registrations under any sequence of overlapping blocks, failures, held requests, session changes and waits."""
+
+import anyio
+from hypothesis import strategies as st
+from hypothesis.stateful import Bundle, consumes, invariant, precondition, rule
+from support.fake_rpc import FakeRpc
+from support.helpers import unanswered
+from support.stateful import STATEFUL, AsyncMachine, Refusals
+
+from asyncnacos.core.reconcile import RESYNC
+from asyncnacos.core.sessions import each_session
+from asyncnacos.exceptions import NacosError, ServerError, UnansweredError, UnavailableError
+from asyncnacos.naming.models import Instance, ServiceKey
+from asyncnacos.naming.registrations import Registrations, to_wire
+from asyncnacos.protocol import Response
+from asyncnacos.protocol.messages import naming as wire
+from asyncnacos.utils.backoff import Backoff
+
+_ORDERS, _USERS = ServiceKey(service="orders", group="g"), ServiceKey(service="users", group="g")
+# Mostly one service, so that its blocks overlap; the other shows that they share nothing with it.
+_SERVICES = st.sampled_from([_ORDERS, _ORDERS, _ORDERS, _USERS])
+# One instance described in two ways, the same address in another cluster, and another instance.
+_INSTANCES = st.sampled_from(
+    [
+        Instance(ip="10.0.0.1", port=1),
+        Instance(ip="10.0.0.1", port=1, weight=2.0),
+        Instance(ip="10.0.0.1", port=1, cluster="blue"),
+        Instance(ip="10.0.0.2", port=2),
+    ]
+)
+# Delays that the clock holds exactly, so that a retry is due at a time the machine can name.
+_BACKOFF = Backoff(initial=1, maximum=4, jitter=0)
+
+_Identity = tuple[str | None, int, str | None]
+"""What tells two instances of a service apart: address, port and cluster."""
+
+
+class _Left(Exception):
+    """Raised in a block that leaves by an exception."""
+
+
+class _Block:
+    """One `register` block: entering until its instances are sent, inside until told to leave, then out."""
+
+    def __init__(self, key: ServiceKey, instances: tuple[Instance, ...]) -> None:
+        self.key = key
+        self.instances = instances
+        self.state = "entering"
+        self.how = ""
+        self.leave = anyio.Event()
+        self.scope = anyio.CancelScope()
+
+
+class RegistrationsMachine(AsyncMachine):
+    """Registrations that follow the sessions of a FakeRpc, whose requests a server of the machine answers.
+
+    A session holds one registration per service, as a connection of a real server does: a register or batch
+    request replaces it whole and a deregister request removes it. The machine answers the requests well, or fails
+    them: it refuses them, takes them on no session, loses the answer after the request took effect, or holds them
+    until they are answered otherwise or time out.
+    """
+
+    blocks = Bundle("blocks")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.server: dict[str, dict[ServiceKey, list[wire.Instance]]] = {}
+        self.opened: list[_Block] = []
+        self.how = "well"
+        self.held: list[anyio.Event] = []
+        self.refusals = Refusals(RESYNC - _BACKOFF.maximum)
+        # Whether nothing failed since the last `quiesce`.
+        self.clean = True
+
+        self.run(self._start())
+
+    async def _start(self) -> None:
+        self.fake = FakeRpc()
+        self.fake.answer(wire.InstanceRequest, self._instance)
+        self.fake.answer(wire.BatchInstanceRequest, self._batch)
+        self.registrations = Registrations(self.fake, namespace="public", backoff=_BACKOFF, timeout=2.0)
+        self.spawn(self._serve)
+
+    @rule(target=blocks, key=_SERVICES, instances=st.lists(_INSTANCES, min_size=1, max_size=3).map(tuple))
+    def register(self, key: ServiceKey, instances: tuple[Instance, ...]) -> _Block:
+        async def register() -> _Block:
+            block = _Block(key, instances)
+            self.opened.append(block)
+            self.spawn(self._hold, block)
+            return block
+
+        return self.run(register())
+
+    @rule(block=consumes(blocks), how=st.sampled_from(["normally", "by an exception", "by a cancellation"]))
+    def leave(self, block: _Block, how: str) -> None:
+        async def leave() -> None:
+            if block.state == "out":
+                return
+            if how == "by a cancellation" or block.state == "entering":
+                block.scope.cancel()
+            else:
+                block.how = how
+                block.leave.set()
+            block.state = "leaving"
+
+        self.run(leave())
+
+    @rule(how=st.sampled_from(["well", "held", "refused", "down", "lost"]))
+    def answer(self, how: str) -> None:
+        """Answer the requests from now on: well, or as one of the failures of the machine."""
+
+        async def answer() -> None:
+            self.how = how
+            while self.held and how != "held":
+                self.held.pop().set()
+
+        self.run(answer())
+        self.clean = self.clean and how == "well"
+
+    @rule()
+    def connect(self) -> None:
+        async def connect() -> None:
+            self.server[self.fake.connect().id] = {}
+
+        self.run(connect())
+        self.refusals.clear()
+
+    @precondition(lambda self: self.fake.session is not None)
+    @rule()
+    def drop(self) -> None:
+        async def drop() -> None:
+            self.fake.drop()
+
+        self.run(drop())
+
+    @rule(seconds=st.sampled_from([0.5, 1.0, 2.0, 4.0, RESYNC]))
+    def wait(self, seconds: float) -> None:
+        self.advance(seconds)
+
+    @rule()
+    def quiesce(self) -> None:
+        """Once nothing fails, one interval brings the session to the union of the open blocks.
+
+        That is the longest that a service waits for its next request: one that the server kept refusing is tried
+        again only then.
+        """
+        self.answer("well")
+        self.advance(RESYNC)
+        self.clean = True
+
+    @invariant()
+    def the_session_holds_the_union_of_the_open_blocks_while_nothing_fails(self) -> None:
+        """Of two descriptions of one instance, that of the block opened later is held; nothing once all left."""
+        session = self.fake.session
+        if not self.clean or session is None:
+            return
+        union: dict[ServiceKey, dict[_Identity, wire.Instance]] = {}
+        for block in self.opened:
+            if block.state in ("entering", "inside"):
+                for instance in map(_sent, block.instances):
+                    union.setdefault(block.key, {})[_identity(instance)] = instance
+        # But for the services that the server refused to deregister for so long that the client gave them up.
+        kept = self.refusals.given_up - set(union)
+        holds = {key: held for key, held in self.server[session.id].items() if key not in kept}
+        assert {key: {_identity(instance): instance for instance in held} for key, held in holds.items()} == union
+        assert all(len(holds[key]) == len(union[key]) for key in holds), f"An instance is held twice: {holds}"
+
+    async def _serve(self) -> None:
+        async with self.fake.open(unanswered) as rpc:
+            await each_session(rpc, self.registrations.serve)
+
+    async def _hold(self, block: _Block) -> None:
+        try:
+            with block.scope:
+                async with self.registrations.register(block.key, block.instances):
+                    block.state = "inside"
+                    await block.leave.wait()
+                    if block.how == "by an exception":
+                        raise _Left
+        except _Left:
+            pass
+        except NacosError as exc:
+            # Only entering fails a block, with what the server answered or for want of an answer in time.
+            if block.state != "entering":
+                self.problem(f"A block of {block.key.service} got {exc!r} after it had entered")
+        finally:
+            block.state = "out"
+
+    async def _instance(self, request: wire.InstanceRequest) -> Response | NacosError:
+        instances = [] if request.type == "deregisterInstance" or request.instance is None else [request.instance]
+        return await self._answer(request, instances) or wire.InstanceResponse(type=request.type)
+
+    async def _batch(self, request: wire.BatchInstanceRequest) -> Response | NacosError:
+        return await self._answer(request, request.instances or []) or wire.BatchInstanceResponse(type=request.type)
+
+    async def _answer(
+        self, request: wire.InstanceRequest | wire.BatchInstanceRequest, instances: list[wire.Instance]
+    ) -> NacosError | None:
+        # The fake records a request, then answers it before awaiting anything, so the last one is this one.
+        session = self.fake.sent[-1].session
+        key = ServiceKey(service=request.service_name or "", group=request.group_name or "")
+        if self.how == "held":
+            self.held.append(held := anyio.Event())
+            await held.wait()
+        error = self.how
+        if error == "refused":
+            if not instances:
+                self.refusals.refused(key, self.now)
+            return ServerError("refused", code=500)
+        if error == "down":
+            return UnavailableError("down")
+        self.refusals.answered(key)
+        if instances:
+            self.server[session][key] = instances
+        else:
+            self.server[session].pop(key, None)
+        return UnansweredError("the answer was lost") if error == "lost" else None
+
+
+def _sent(instance: Instance) -> wire.Instance:
+    return to_wire(instance, ephemeral=True)
+
+
+def _identity(instance: wire.Instance) -> _Identity:
+    return (instance.ip, instance.port, instance.cluster_name)
+
+
+RegistrationsMachine.TestCase.settings = STATEFUL
+TestRegistrations = RegistrationsMachine.TestCase
+
+
+def test_the_last_block_that_leaves_by_an_exception_while_disconnected_leaves_nothing_on_the_next_session() -> None:
+    state = RegistrationsMachine()
+    try:
+        instance = Instance(ip="10.0.0.1", port=1)
+        state.connect()
+        first = state.register(key=_ORDERS, instances=(instance,))
+        second = state.register(key=_ORDERS, instances=(instance,))
+        state.drop()
+        state.leave(block=second, how="normally")
+        state.leave(block=first, how="by an exception")
+        state.connect()
+        state.the_session_holds_the_union_of_the_open_blocks_while_nothing_fails()
+    finally:
+        state.teardown()

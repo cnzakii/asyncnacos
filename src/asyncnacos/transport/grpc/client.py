@@ -9,7 +9,7 @@ from typing import TypeVar, cast
 
 import anyio
 
-from asyncnacos.exceptions import NacosError, UnavailableError
+from asyncnacos.exceptions import NacosError, UnansweredError, UnavailableError
 from asyncnacos.protocol import Module, Request, Resource, Response
 from asyncnacos.protocol.messages.connection import ConnectResetRequest, HealthCheckRequest
 from asyncnacos.utils.background import background
@@ -122,6 +122,7 @@ class _GrpcRpc:
         headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
         session: Session | None = None,
+        idempotent: bool = True,
     ) -> R:
         """Send a request; see `Rpc.request`."""
         limit = self._timeout if timeout is None else timeout
@@ -131,23 +132,38 @@ class _GrpcRpc:
             return await self._request_on(cast(Connection, session), message, headers, limit)
         failure = "no connection was ready"
         unknown: Connection | None = None
+        # Whether an attempt was sent that no server answered: such a request may have been handled all the same.
+        sent = False
         with anyio.move_on_after(limit):
             for attempt in range(_RETRIES + 1):
                 if attempt:
                     await anyio.sleep(min(_RETRY_DELAY, limit / 3))
-                connection = await _connection(self._current, unknown)
-                failure = f"{connection.address} did not answer"
                 try:
-                    response = await connection.request(message, headers=headers, timeout=limit)
+                    connection = await _connection(self._current, unknown)
                 except UnavailableError as exc:
                     failure = exc.message
+                    break
+                failure = f"{connection.address} did not answer"
+                before, sent = sent, True
+                try:
+                    response = await connection.request(message, headers=headers, timeout=limit)
+                except UnansweredError as exc:
+                    failure = exc.message
+                    if not idempotent:
+                        break
                     _logger.debug("%s failed on attempt %d: %s", type(message).__name__, attempt + 1, failure)
                     continue
                 if self._known(connection, response):
                     return check_response(message, response)
+                # A server that no longer knows the connection has not handled this attempt.
+                sent = before
                 failure = f"{connection.address} no longer knows the connection"
                 unknown = connection
-        raise UnavailableError(f"{type(message).__name__} got no answer within {limit} s: {failure}")
+        if sent:
+            raise UnansweredError(
+                f"{type(message).__name__} got no answer within {limit} s: {failure}; the server may have handled it"
+            )
+        raise UnavailableError(f"{type(message).__name__} was not handled within {limit} s: {failure}")
 
     async def sessions(self) -> AsyncGenerator[Session]:
         """Iterate over the current session and each new one; see `Rpc.sessions`."""
@@ -167,11 +183,12 @@ class _GrpcRpc:
     async def _request_on(
         self, connection: Connection, message: Request[R], headers: Mapping[str, str], limit: float
     ) -> R:
-        if not connection.closed:
-            response = await connection.request(message, headers=headers, timeout=limit)
-            if self._known(connection, response) and not connection.closed:
-                return check_response(message, response)
-        raise UnavailableError(f"{type(message).__name__} lost its connection {connection.id} to {connection.address}")
+        if connection.closed:
+            raise UnavailableError(f"{type(message).__name__} was not sent: its connection {connection.id} closed")
+        response = await connection.request(message, headers=headers, timeout=limit)
+        if not self._known(connection, response):
+            raise UnavailableError(f"{type(message).__name__} was not handled: {connection.address} no longer knows it")
+        return check_response(message, response)
 
     def _known(self, connection: Connection, response: Response) -> bool:
         """Return whether the server knew the connection that `response` came on, abandoning one that it did not."""
