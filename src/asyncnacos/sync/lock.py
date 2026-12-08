@@ -54,10 +54,10 @@ class SyncLockClient:
     """A blocking client of the Nacos lock service, open while its `with` block runs.
 
     It runs an `asyncnacos.lock.LockClient` on an event loop in a thread of its own, which entering starts and leaving
-    stops; see that class for what entering and leaving do. A blocking block cannot be interrupted, so losing a
-    lease never stops the body of its block: the block only raises LockLostError when it ends, and the body
-    checks `SyncLease.held` before each side effect that needs the lock. The methods may be called from several
-    threads at once; called outside the block, or from a thread that runs an event loop, they raise RuntimeError.
+    stops; see that class and its methods for what they do. A blocking body cannot be cancelled, so losing a lease
+    never stops it: the block raises LockLostError only when it ends, and the body should check `SyncLease.held`
+    before each side effect that needs the lock. The methods may be called from several threads at once. Called
+    outside the block, or from a thread that runs an event loop, they raise RuntimeError.
     """
 
     def __init__(self, **kwargs: Unpack[ConnectionArgs]) -> None:
@@ -102,13 +102,6 @@ class SyncLockClient:
             lambda: _held(self._portal, self._client.lock(key, ttl=ttl, renew=renew, timeout=timeout))
         )
 
-    def try_lock(self, key: str, *, ttl: float = 30.0, renew: bool = True) -> AbstractContextManager[SyncLease | None]:
-        """Hold a lock if no other owner holds it now, else yield None; see `asyncnacos.lock.LockClient.try_lock`.
-
-        A lost lease stops no body, as with `lock`.
-        """
-        return self._portal.enter(lambda: _tried(self._portal, self._client.try_lock(key, ttl=ttl, renew=renew)))
-
     def acquire(self, key: str, *, ttl: float = 30.0, renew: bool = True, timeout: float | None = None) -> SyncLease:
         """Return a lease of a lock, waiting for it; see `asyncnacos.lock.LockClient.acquire`, with the same arguments.
 
@@ -135,11 +128,3 @@ class SyncLockClient:
 async def _held(portal: Portal, context: AbstractAsyncContextManager[lock.Lease]) -> AsyncGenerator[SyncLease]:
     async with context as lease:
         yield SyncLease(portal, lease)
-
-
-@asynccontextmanager
-async def _tried(
-    portal: Portal, context: AbstractAsyncContextManager[lock.Lease | None]
-) -> AsyncGenerator[SyncLease | None]:
-    async with context as lease:
-        yield None if lease is None else SyncLease(portal, lease)

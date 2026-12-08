@@ -49,7 +49,7 @@ async def test_renewal_runs_while_the_lock_is_held_at_most_renew_every_apart() -
     assert server.operations[:3] == [_ACQUIRE, _RENEW, _RENEW]
     assert (held, _RENEWAL in tasks) == ({"k": owner}, False)
     assert {request.lock_instance for request in fake.sent_of(LockOperationRequest)[1:3]} == {
-        LockInstance(key="k", expired_time=30000, lock_type="NACOS_LOCK", owner=owner)
+        LockInstance(key="k", expired_time=30000, lock_type="NON_REENTRANT", owner=owner)
     }
 
 
@@ -269,10 +269,10 @@ async def test_without_renewal_leaving_early_releases_the_lock() -> None:
     fake, server = connected()
 
     with anyio.fail_after(5):
-        async with open_locks(fake) as locks, locks.try_lock("k", ttl=30.0, renew=False) as lease:
+        async with open_locks(fake) as locks, locks.lock("k", ttl=30.0, renew=False):
             pass
 
-    assert (lease is not None, server.operations, server.holders) == (True, [_ACQUIRE, _RELEASE], {})
+    assert (server.operations, server.holders) == ([_ACQUIRE, _RELEASE], {})
 
 
 async def test_closing_locks_cancels_a_running_block_with_lock_lost_and_leaves_the_lock_to_the_connection() -> None:
@@ -668,7 +668,7 @@ _FAST = Backoff(initial=0.01, maximum=0.05)
 
 
 def _lock(key: str) -> LockInstance:
-    return LockInstance(key=key, expired_time=30000, lock_type="NACOS_LOCK", owner="me")
+    return LockInstance(key=key, expired_time=30000, lock_type="NON_REENTRANT", owner="me")
 
 
 def _operations(fake: FakeRpc) -> list[LockOperation | None]:

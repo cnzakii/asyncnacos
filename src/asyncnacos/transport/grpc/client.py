@@ -288,7 +288,8 @@ async def _serve(
 
 async def _check_health(connection: Connection, keepalive: float) -> None:
     while True:
-        await anyio.sleep(connection.last_active + keepalive - anyio.current_time())
+        # The deadline may have passed already: the setup can outlast keepalive, and time passes after the check below.
+        await anyio.sleep(max(0.0, connection.last_active + keepalive - anyio.current_time()))
         if anyio.current_time() - connection.last_active < keepalive:
             continue
         if not await _healthy(connection):

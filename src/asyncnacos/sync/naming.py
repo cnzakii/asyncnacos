@@ -29,9 +29,9 @@ class SyncNamingClient:
     """A blocking client of the Nacos naming service, open while its `with` block runs.
 
     It runs an `asyncnacos.naming.NamingClient` on an event loop in a thread of its own, which entering starts and
-    leaving stops; see that class for what entering and leaving do, and its methods for what these do. Each
-    method blocks until its async counterpart returns. The methods may be called from several threads at once;
-    called outside the block, or from a thread that runs an event loop, they raise RuntimeError.
+    leaving stops; see that class and its methods for what they do. Each method blocks until its async
+    counterpart returns. The methods may be called from several threads at once. Called outside the block, or
+    from a thread that runs an event loop, they raise RuntimeError.
     """
 
     def __init__(self, **kwargs: Unpack[ClientArgs]) -> None:

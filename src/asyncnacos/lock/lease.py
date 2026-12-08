@@ -1,4 +1,5 @@
-"""Lease, a lock that the client holds, hold, which keeps it for a block, and Holdings, what one session holds."""
+"""Lease, a lock that the client holds; hold, which ties a lease to a block; Holdings, what the server may hold for
+the owners of one session."""
 
 import asyncio
 import enum
@@ -58,7 +59,7 @@ def outcome(response: LockOperationResponse) -> LockResult:
     """Return the outcome of an acquisition or a release.
 
     Raises:
-        UnsupportedError: The response has none, as from Nacos 3.0 to 3.2, which know no owner and no queue.
+        UnsupportedError: The response has none, which no Nacos 3.3 server sends.
     """
     if response.lock_result is None:
         raise UnsupportedError(UNSUPPORTED)
@@ -136,8 +137,8 @@ class Holdings:
 
 
 class _LeaseState(enum.Enum):
-    """Whether a lease is held; LOST is final, and RELEASED turns LOST only when the server answers its release
-    that the client did not hold the lock any more."""
+    """Whether a lease is held. LOST is final; RELEASED turns LOST only when the server answers the release that the
+    client no longer held the lock."""
 
     HELD = "held"
     RELEASED = "released"
@@ -147,25 +148,27 @@ class _LeaseState(enum.Enum):
 class Lease:
     """A lock that the client holds, from its acquisition until it is released or lost.
 
-    The server keeps the lock for its TTL after the acquisition and after each renewal, and while the connection
-    that acquired it stays open. Until the lease is released, the client renews it every third of the TTL, at
-    most 10 seconds apart, and gives each renewal until the TTL runs out. The lease is lost when the connection
-    that acquired it closes, since the server then frees the lock; when the server answers that the client no
-    longer holds the lock, as after the TTL passed; when no renewal succeeded before the TTL ran out, measured
-    from when the last successful one was sent; and when the client closes. A lease acquired with `renew=False`
-    is never renewed, so it is also lost when its TTL runs out after the acquisition. A lost lease stays lost,
-    and `release` does not release it; only when its renewals got no answer, of which one may have reached the
-    server all the same, does the client have the server release the lock, in the background.
+    The server keeps the lock for its TTL after the acquisition and after each renewal, and only while the
+    connection that acquired it stays open. Until the lease is released, the client renews it every third of the
+    TTL, at most 10 seconds apart. The lease is lost, for good, when:
 
-    Losing the lease of a `lock` or `try_lock` block cancels the body of the block at its next `await`, and the
-    block then raises LockLostError. Losing one that `acquire` or `try_acquire` returned cancels nothing, since
-    it has no block: the loss is logged, `held` turns false and `release` raises LockLostError, so check `held`
-    before each side effect that needs the lock.
+    - the connection that acquired it closes, since the server then frees the lock;
+    - the server answers that the client no longer holds the lock;
+    - no renewal succeeds within the TTL, counted from when the last successful one was sent, or, with
+      `renew=False`, the TTL runs out after the acquisition;
+    - the client closes.
 
-    The limits are those of any lock with a TTL: a body is cancelled only at an `await`, so it may run on for a
-    while after the server freed the lock; what it already wrote is not undone; and a holder cut off from the
-    server cannot know that it lost the lock before the connection is found dead or its TTL runs out. Nacos gives
-    no fencing token, so data that two holders must never write needs an idempotent write or a version check.
+    `release` does not release a lost lease. Only when a renewal got no answer, and so may still have reached the
+    server, does the client have the server release the lock, in the background.
+
+    Losing the lease of a `lock` block cancels the body at its next `await`, and the block raises LockLostError.
+    Losing one that `acquire` or `try_acquire` returned cancels nothing: the loss is logged, `held` turns false
+    and `release` raises LockLostError, so check `held` before each side effect that needs the lock.
+
+    The limits are those of any lock with a TTL. A body is cancelled only at an `await`, so it may run on after
+    the server freed the lock, and what it already wrote is not undone. A holder cut off from the server cannot
+    know that it lost the lock until the connection is found dead or its TTL runs out. Nacos gives no fencing
+    token, so data that two holders must never both write needs an idempotent write or a version check.
 
     Attributes:
         key: The name of the lock.
@@ -211,8 +214,8 @@ class Lease:
     async def release(self) -> None:
         """Release the lock and stop renewing it; once released, calling again or leaving the block does nothing.
 
-        When the server does not answer within the timeout, or answers with an error, the release goes on in the
-        background while the connection that acquired the lock stays open, until the lock would have expired.
+        If the server does not answer within the timeout, or answers with an error, the release goes on in the
+        background until the lock would have expired, as long as the connection that acquired it stays open.
 
         Raises:
             LockLostError: The lease was lost, its TTL has run out, or the server answers that the client did not

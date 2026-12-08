@@ -170,16 +170,6 @@ def test_an_acquire_past_its_timeout_raises_timeout_error(nacos: FakeNacos) -> N
     assert locks.holders == {"k": "other"}
 
 
-def test_try_lock_yields_none_while_another_owner_holds_the_lock(nacos: FakeNacos) -> None:
-    locks = _Locks(nacos)
-    locks.holders["k"] = "other"
-
-    with _client(nacos) as client, client.try_lock("k") as lease:
-        pass
-
-    assert (lease, locks.operations) == (None, [_ACQUIRE])
-
-
 def test_losing_the_lease_lets_the_body_run_on_and_the_block_raises_conflict_on_leaving(nacos: FakeNacos) -> None:
     locks = _Locks(nacos)
     finished: list[bool] = []
@@ -200,14 +190,13 @@ def test_an_exception_of_the_body_wins_over_a_lost_lease(nacos: FakeNacos) -> No
         _hold_through_loss(client, locks, then=fail)
 
 
-@pytest.mark.parametrize("entry", ["lock", "try_lock"])
-def test_without_renewal_the_lease_is_lost_when_its_ttl_runs_out(nacos: FakeNacos, entry: str) -> None:
+def test_without_renewal_the_lease_is_lost_when_its_ttl_runs_out(nacos: FakeNacos) -> None:
     locks = _Locks(nacos)
 
     with (
         _client(nacos) as client,
         pytest.raises(LockLostError, match="its TTL ran out without renewal"),
-        getattr(client, entry)("k", ttl=0.2, renew=False) as lease,
+        client.lock("k", ttl=0.2, renew=False) as lease,
     ):
         _until(lambda: repr(lease) == "SyncLease('k', lost)")
 

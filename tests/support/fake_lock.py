@@ -147,7 +147,7 @@ class FakeLockServer:
             await self._rpc.push(
                 LockNotificationRequest(
                     lock_key=key,
-                    lock_type="NACOS_LOCK",
+                    lock_type="NON_REENTRANT",
                     owner=head,
                     notification_type=LockNotificationType.AVAILABLE,
                 )

@@ -46,7 +46,8 @@ class LockLostError(ConflictError):
 
 class UnavailableError(NacosError):
     """No server took the request: none was connected within the timeout, the server list could not be obtained, or
-    the client closed. Raised as itself, it says that the server did nothing; see UnansweredError for the rest."""
+    the client closed. Raised as itself, it means that the server did nothing; its subclass UnansweredError means
+    that the outcome is unknown."""
 
 
 class UnansweredError(UnavailableError):

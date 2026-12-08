@@ -100,14 +100,17 @@ class Watches:
     """The watched configurations of a client.
 
     Watches of one key share one entry, which every session reads and listens to; see Reconciler. A key is read
-    on its own, then listened to with the MD5 that was read, so that one that cannot be read or listened to keeps
-    no other from its watches; the first watch of a key waits for both. A change push and each new session have
-    the key compared with the server, as has every `RESYNC` seconds: the keys that are due together are listened
-    to by batches of at most 3000, each with the MD5 that the client holds, and those that the server says changed
-    are read again. A batch that the server refuses is split down to the key it refuses. The failover data of
-    every watched key is read again every `failover_interval` seconds, whether a server is connected or not, and
-    wins over the server while it exists; once it is deleted, the watches go back to the server value, or keep
-    the failover value until the server has sent one.
+    on its own, then listened to with the MD5 that was read, so that a key that cannot be read or listened to
+    holds back no other; the first watch of a key waits for both.
+
+    A change push, each new session and every `RESYNC` seconds have the key compared with the server: the keys
+    that are due together are listened to in batches of at most 3000, each with the MD5 that the client holds,
+    and those that the server says changed are read again. A batch that the server refuses is split down to the
+    key it refuses.
+
+    The failover data of every watched key is read every `failover_interval` seconds, whether a server is
+    connected or not, and wins over the server while it exists. Once it is deleted, the watches go back to the
+    server value, or keep the failover value until the server has sent one.
     """
 
     def __init__(
@@ -174,7 +177,7 @@ class Watches:
         # alibaba/nacos@3.3.1:client/src/main/java/com/alibaba/nacos/client/config/impl/ClientWorker.java:1201
         item = await query(self._rpc, self._namespace, key, notify=value.known, session=session)
         self._local.remember(local_key(self._namespace, key), item)
-        _logger.debug("The configuration %s of group %s changed", key.data_id, key.group)
+        _logger.debug("Read the configuration %s of group %s", key.data_id, key.group)
         value.take(item)
         if (await self._listen(session, True, [(key, _held_md5(value))])).changed_configs:
             # It changed again between the read and the listen, which no push tells.

@@ -114,12 +114,14 @@ class _Open(msgspec.Struct, frozen=True):
 class ConfigClient:
     """A client of the Nacos configuration service, open while its `async with` block runs.
 
-    Entering connects to a server and starts the background work: listening to watched configurations on each
-    session, reading their failover data, and saving snapshots. Leaving normally ends every watch, saves pending
-    snapshots and closes the connection after answering the push in progress; an exception or a cancellation releases
-    everything at once. A failure of background work is logged and retried, never raised into the block. Calling
-    a method outside the block raises RuntimeError. One block may be open at a time: entering the client while
-    it is open raises RuntimeError, and entering it again after its block has left reconnects.
+    Entering connects to a server and starts the background work: listening to the watched configurations on
+    each session, reading their failover data and saving snapshots. Leaving normally ends every watch, saves
+    pending snapshots and closes the connection after answering the push in progress. Leaving by an exception or
+    a cancellation releases everything at once. Background failures are logged and retried, never raised into
+    the block.
+
+    Calling a method outside the block raises RuntimeError. One block may be open at a time: entering the client
+    while it is open raises RuntimeError, and entering it again after its block has left reconnects.
     """
 
     def __init__(
@@ -270,13 +272,16 @@ class ConfigClient:
     ) -> AbstractAsyncContextManager[AsyncIterator[ConfigItem | None]]:
         """Follow a configuration while the context is open.
 
-        The iterator yields the current value first, as `get` reads it, then the latest value after each change,
-        None while the configuration does not exist. Failover data of the key wins over the server; a change to
-        it is seen within 5 seconds, and deleting it returns the iteration to the server value, or keeps the
-        failover value until the server has sent one. A reader that falls behind skips to the latest value.
-        Watches of one key share one listen on the server, which the first of them waits for on entering, with
-        its first read, and which leaving the last of them normally stops. The iteration ends when the client
-        closes.
+        The iterator yields the current value first, as `get` reads it, then the latest value after each change:
+        None while the configuration does not exist. A reader that falls behind skips to the latest value. The
+        iteration ends when the client closes.
+
+        Failover data of the key wins over the server, and a change to it is seen within 5 seconds. Once it is
+        deleted, the iteration returns to the server value, or keeps the failover value until the server sends
+        one.
+
+        Watches of one key share one listen on the server. Entering the first of them waits for the listen and
+        the first read; leaving the last of them normally stops the listen.
 
         Args:
             data_id: The data id.
@@ -297,13 +302,14 @@ class ConfigClient:
     ) -> AbstractAsyncContextManager[AsyncIterator[ConfigKeyEvent]]:
         """Follow which configurations of the namespace match the patterns while the context is open.
 
-        A pattern is exact, `*`, `prefix*`, `*suffix` or `*infix*`. The iterator yields an `added` event for each
-        matching key the server reports, then `added` and `removed` events as keys start and stop matching. A
-        reader that falls behind gets at most one pending event per key, and none for a key that came and went
-        meanwhile. Watches of one pattern share one watch on the server, which is watched again after each
-        reconnection. It needs a Nacos 3 server; the iteration ends when the client closes, and raises when the
-        client reconnects to a server that cannot keep the watch, which a watch started afterwards does not
-        inherit.
+        Needs Nacos 3. A pattern is exact, `*`, `prefix*`, `*suffix` or `*infix*`. The iterator yields an `added`
+        event for each matching key the server reports, then `added` and `removed` events as keys start and stop
+        matching. A reader that falls behind gets at most one pending event per key, and none for a key that came
+        and went meanwhile. The iteration ends when the client closes.
+
+        Watches of one pattern share one watch on the server, which is watched again after each reconnection. If
+        the client reconnects to a server that cannot keep the watch, the iteration raises; a watch started
+        afterwards starts afresh.
 
         Args:
             data_id_pattern: The pattern of the data ids.

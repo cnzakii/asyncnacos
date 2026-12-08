@@ -18,8 +18,9 @@ User-visible changes to asyncnacos are recorded here.
   it closes; `timeout` limits the wait for a lock, and `renew=False` holds a
   lock for a fixed TTL. `acquire` and `try_acquire` return a lease without a
   block, which the client renews until `Lease.release`; `Lease.held` says
-  whether the lock is still held. Locks need Nacos 3.3 or later and raise
-  `UnsupportedError` on older servers.
+  whether the lock is still held. Locks need Nacos 3.3 or later: Nacos 2
+  raises `UnsupportedError`, and Nacos 3.0 to 3.2 refuse them with
+  `ServerError`. They exclude the non-reentrant locks of the Java client.
 - `asyncnacos.sync`: `SyncConfigClient`, `SyncNamingClient` and
   `SyncLockClient`, blocking clients with the same shape. Ctrl+C during a
   blocking call cancels it and raises `KeyboardInterrupt`.
@@ -28,11 +29,13 @@ User-visible changes to asyncnacos are recorded here.
 - Username and password or access-key authentication, static server lists or
   an address server, TLS, local snapshots and failover files.
 - Recovery from a server that does not answer: watches, subscriptions,
-  registrations and fuzzy watches are restored after each reconnection and
-  corrected within 3 minutes after a request that failed or timed out; one
-  that the server refuses is retried apart from the others, and given up with
-  a warning after 3 minutes. A request for a lock whose outcome is unknown is
-  undone in the background, so no lock is left held by nobody.
+  registrations and fuzzy watches are restored after each reconnection. A
+  request that fails is retried with a backoff, and one that got no answer or
+  was refused is synced once more 3 minutes later, in case the server acted on
+  it. One that the server refuses is retried on its own for 3 minutes, then,
+  with a warning, every 3 minutes while it is still wanted. A request for a lock whose
+  outcome is unknown is undone in the background, so that the lock it may have
+  taken is released.
 - `UnansweredError`, an `UnavailableError` for a request that was sent and got
   no answer, so that the server may have handled it; `publish` with `cas_md5`
   raises it rather than sending the request again.

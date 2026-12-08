@@ -374,6 +374,16 @@ async def test_a_failed_health_check_makes_the_client_reconnect(nacos: FakeNacos
         await nacos.connections[0].closed.wait()
 
 
+async def test_a_handshake_longer_than_keepalive_is_health_checked_without_reconnecting() -> None:
+    # A server that does not negotiate abilities makes the setup wait longer than this keepalive.
+    async with FakeNacos(negotiation=False) as nacos:
+        with anyio.fail_after(5):
+            async with _connect([nacos.address], keepalive=0.05):
+                await nacos.requested(HealthCheckRequest, 2)
+
+        assert nacos.received_types().count("ServerCheckRequest") == 1
+
+
 async def test_a_request_that_fails_on_every_attempt_raises_unavailable_with_the_last_failure(
     nacos: FakeNacos,
 ) -> None:
