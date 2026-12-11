@@ -1,4 +1,5 @@
 import logging
+import time
 from collections.abc import AsyncGenerator, Iterable, Mapping
 from contextlib import asynccontextmanager
 
@@ -353,6 +354,27 @@ async def test_a_released_key_whose_time_ran_out_is_forgotten_and_settled_with_a
     assert sorted(record.getMessage() for record in caplog.records if "retrying" not in record.getMessage()) == [
         "Could not release for 'other', which the server keeps refusing; giving up: refused",
         "Gave up trying to release for 'gone', which the server keeps no longer",
+    ]
+
+
+async def test_a_refused_key_whose_retry_comes_after_its_time_ran_out_is_given_up_as_refused(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    sync = _Sync({"other": [_REFUSED] * 1000})
+    reconciler = _reconciler(sync, {}, backoff=Backoff(initial=0.05, maximum=0.05, jitter=0))
+
+    with caplog.at_level(logging.WARNING):
+        async with _served(reconciler):
+            reconciler.mark("other", until=anyio.current_time() + 0.2)
+            await sync.ran(1)
+            await wait_all_tasks_blocked()
+            # The loop wakes for the retry only once its time has run out, as on a busy machine.
+            time.sleep(0.25)
+            await reconciler.settled("other")
+
+    assert len(sync.calls) == 1
+    assert [record.getMessage() for record in caplog.records if "retrying" not in record.getMessage()] == [
+        "Could not release for 'other', which the server keeps refusing; giving up: refused",
     ]
 
 
