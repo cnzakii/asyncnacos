@@ -235,8 +235,9 @@ class ConfigClient:
             content: The content, which must not be blank.
             group: The group, of the same characters as `data_id`.
             type: The content type, such as `yaml`; None stores `text`.
-            cas_md5: Publish only if the stored content has this MD5, such as `ConfigItem.md5`. The server
-                ignores it when the configuration does not exist, and creates it.
+            cas_md5: Publish only if the stored content has this MD5, such as `ConfigItem.md5`. A configuration
+                that does not exist is created whatever the MD5, and the server does not guard the creation: of
+                two publishes that create it at once, both may succeed, the last one winning.
 
         Raises:
             ValueError: `data_id`, `group` or `content` is invalid.
@@ -274,7 +275,8 @@ class ConfigClient:
 
         The iterator yields the current value first, as `get` reads it, then the latest value after each change:
         None while the configuration does not exist. A reader that falls behind skips to the latest value. The
-        iteration ends when the client closes.
+        iteration ends when the client closes. A wait for the next value that is cancelled, as by a timeout,
+        loses nothing, and the iteration goes on.
 
         Failover data of the key wins over the server, and a change to it is seen within 5 seconds. Once it is
         deleted, the iteration returns to the server value, or keeps the failover value until the server sends
@@ -305,7 +307,8 @@ class ConfigClient:
         Needs Nacos 3. A pattern is exact, `*`, `prefix*`, `*suffix` or `*infix*`. The iterator yields an `added`
         event for each matching key the server reports, then `added` and `removed` events as keys start and stop
         matching. A reader that falls behind gets at most one pending event per key, and none for a key that came
-        and went meanwhile. The iteration ends when the client closes.
+        and went meanwhile. The iteration ends when the client closes. A wait for the next event that is
+        cancelled, as by a timeout, loses nothing, and the iteration goes on.
 
         Watches of one pattern share one watch on the server, which is watched again after each reconnection. If
         the client reconnects to a server that cannot keep the watch, the iteration raises; a watch started

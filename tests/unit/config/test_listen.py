@@ -83,6 +83,24 @@ async def test_a_watch_yields_the_current_value_then_the_value_after_a_change_pu
     ]
 
 
+async def test_a_watch_whose_wait_timed_out_yields_the_next_change() -> None:
+    fake = FakeRpc()
+    server = FakeConfigServer(fake)
+    server.contents[("d", "g")] = "a"
+    fake.connect()
+
+    with anyio.fail_after(5):
+        async with _watching(fake) as watches, watches.watch(_KEY) as values:
+            await anext(values)
+            with anyio.move_on_after(0.05) as waiting:
+                await anext(values)
+            server.contents[("d", "g")] = "b"
+            watches.changed(_KEY)
+            changed = await anext(values)
+
+    assert (waiting.cancelled_caught, changed) == (True, _item("b"))
+
+
 async def test_a_watch_yields_none_while_the_configuration_is_missing_then_its_value() -> None:
     fake = FakeRpc()
     server = FakeConfigServer(fake)

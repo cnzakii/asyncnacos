@@ -5,7 +5,7 @@ import enum
 import math
 import uuid
 from collections.abc import AsyncGenerator
-from contextlib import AbstractAsyncContextManager, AsyncExitStack, aclosing, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from types import TracebackType
 from typing import Annotated, Any, Self, cast
 
@@ -383,10 +383,9 @@ class Locks:
         with anyio.move_on_at(anyio.current_time() + self._timeout if deadline is None else deadline):
             # A session that is there is found without a checkpoint, which alone notices a deadline that passed.
             await anyio.lowlevel.checkpoint_if_cancelled()
-            async with aclosing(aiter(self._holdings)) as values:
-                async for holdings in values:
-                    if holdings is not None:
-                        return holdings
+            async for holdings in self._holdings:
+                if holdings is not None:
+                    return holdings
             raise UnavailableError("The client closed")
         raise failure or UnavailableError(f"No server was connected within {self._timeout} s")
 

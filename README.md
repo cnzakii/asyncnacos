@@ -174,8 +174,10 @@ async with config.watch("app.yaml") as values:
 ```
 
 The iterator yields the current value first, then the latest value after each
-change. To follow several configurations, open each watch in a task of its
-own, such as in an `asyncio.TaskGroup`.
+change. A timeout around `anext` cancels only that wait, and the watch goes on;
+the same holds for `subscribe` and `fuzzy_watch`. To follow several
+configurations, open each watch in a task of its own, such as in an
+`asyncio.TaskGroup`.
 
 ### Fuzzy watch
 
@@ -339,8 +341,10 @@ own `Storage` to keep the data elsewhere.
 
 ## Errors
 
-Invalid arguments raise `ValueError` when you call. Calling a client outside
-its block raises `RuntimeError`. Everything else derives from `NacosError`:
+Invalid arguments, such as a name that Nacos would refuse, raise `ValueError`
+when you call, before anything is sent; no other failure raises it. Calling a
+client outside its block raises `RuntimeError`. Everything else derives from
+`NacosError`:
 
 | Exception          | Raised when                                                     |
 | ------------------ | --------------------------------------------------------------- |

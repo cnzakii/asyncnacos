@@ -1,7 +1,6 @@
 """FakeHttp: an HttpTransport that answers with a function of the request and records every request."""
 
 from collections.abc import Callable, Mapping
-from contextlib import aclosing
 
 import anyio
 import msgspec
@@ -73,7 +72,6 @@ class FakeHttp:
     async def received(self, count: int, *, timeout: float = 5.0) -> None:
         """Wait until `count` requests have been received in total."""
         with anyio.fail_after(timeout):
-            async with aclosing(aiter(self._count)) as counts:
-                async for received in counts:
-                    if received >= count:
-                        return
+            async for received in self._count:
+                if received >= count:
+                    return

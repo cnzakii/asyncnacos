@@ -110,6 +110,23 @@ async def test_a_watch_yields_the_synced_keys_then_the_keys_that_start_and_stop_
     ]
 
 
+async def test_a_watch_whose_wait_timed_out_yields_every_later_event() -> None:
+    fake = FakeRpc()
+    fake.connect(abilities=_FUZZY)
+
+    with anyio.fail_after(5):
+        async with _fuzzy(fake) as watches, watches.watch(_APPS) as events:
+            watches.synced(_sync(("app1+g", "ADD_CONFIG")))
+            first = await _next(events, 1)
+            with anyio.move_on_after(0.05) as waiting:
+                await anext(events)
+            watches.synced(_sync(("app3+g", "ADD_CONFIG"), ("app2+g", "ADD_CONFIG")))
+            later = await _next(events, 2)
+
+    assert waiting.cancelled_caught
+    assert first + later == [_event("added", "app1"), _event("added", "app2"), _event("added", "app3")]
+
+
 async def test_joins_waiting_for_a_refused_watch_all_fail_and_the_next_join_watches_afresh() -> None:
     fake = FakeRpc()
     fake.connect(abilities=_FUZZY)

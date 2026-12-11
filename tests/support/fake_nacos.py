@@ -4,7 +4,6 @@ import asyncio
 import inspect
 import itertools
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import aclosing
 from types import MappingProxyType
 from typing import Any, Literal, Self, TypeVar
 
@@ -214,10 +213,9 @@ class FakeNacos:
     async def requested(self, message_type: type[Message], count: int = 1, *, timeout: float = 2.0) -> None:
         """Wait until `count` messages of `message_type` have been received in total, refused ones included."""
         with anyio.fail_after(timeout):
-            async with aclosing(aiter(self._count)) as counts:
-                async for _ in counts:
-                    if sum(isinstance(item.message, message_type) for item in self.received) >= count:
-                        return
+            async for _ in self._count:
+                if sum(isinstance(item.message, message_type) for item in self.received) >= count:
+                    return
         raise AssertionError("FakeNacos stopped")
 
     def received_types(self) -> list[str]:
@@ -227,10 +225,9 @@ class FakeNacos:
     async def connected(self, count: int = 1, *, timeout: float = 2.0) -> FakeConnection:
         """Wait until `count` connections have been set up in total and return the last of them."""
         with anyio.fail_after(timeout):
-            async with aclosing(aiter(self._connections)) as values:
-                async for connections in values:
-                    if len(connections) >= count:
-                        return connections[count - 1]
+            async for connections in self._connections:
+                if len(connections) >= count:
+                    return connections[count - 1]
         raise AssertionError("FakeNacos stopped")
 
     def reset_to(self) -> ConnectResetRequest:

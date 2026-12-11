@@ -4,7 +4,7 @@ import itertools
 import logging
 import random
 from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence
-from contextlib import aclosing, asynccontextmanager
+from contextlib import asynccontextmanager
 from typing import TypeVar, cast
 
 import anyio
@@ -167,10 +167,9 @@ class _GrpcRpc:
 
     async def sessions(self) -> AsyncGenerator[Session]:
         """Iterate over the current session and each new one; see `Rpc.sessions`."""
-        async with aclosing(aiter(self._current)) as connections:
-            async for connection in connections:
-                if connection is not None and not connection.closed:
-                    yield connection
+        async for connection in self._current:
+            if connection is not None and not connection.closed:
+                yield connection
 
     async def abilities(self) -> Mapping[str, bool]:
         """Return the abilities of the server of a session; see `Rpc.abilities`."""
@@ -208,10 +207,9 @@ async def _ready(current: Latest[Connection | None], timeout: float) -> Connecti
 
 
 async def _connection(current: Latest[Connection | None], excluding: Connection | None) -> Connection:
-    async with aclosing(aiter(current)) as connections:
-        async for connection in connections:
-            if connection is not None and connection is not excluding and not connection.closed:
-                return connection
+    async for connection in current:
+        if connection is not None and connection is not excluding and not connection.closed:
+            return connection
     raise UnavailableError("The connection is closed")
 
 
@@ -309,9 +307,8 @@ async def _healthy(connection: Connection) -> bool:
 
 
 async def _follow(connection: Connection, servers: Latest[Sequence[Address]]) -> None:
-    async with aclosing(aiter(servers)) as lists:
-        async for addresses in lists:
-            if connection.address not in addresses:
-                _logger.info("%s left the server list; switching servers", connection.address)
-                await connection.close()
-                return
+    async for addresses in servers:
+        if connection.address not in addresses:
+            _logger.info("%s left the server list; switching servers", connection.address)
+            await connection.close()
+            return

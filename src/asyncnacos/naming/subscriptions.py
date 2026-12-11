@@ -2,7 +2,7 @@
 
 import logging
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import aclosing, asynccontextmanager
+from contextlib import asynccontextmanager
 from functools import partial
 from typing import NoReturn
 
@@ -16,7 +16,7 @@ from asyncnacos.protocol.messages import naming as wire
 from asyncnacos.storage.base import StorageKey
 from asyncnacos.transport.rpc import Rpc, Session
 from asyncnacos.utils.backoff import Backoff
-from asyncnacos.utils.latest import Latest
+from asyncnacos.utils.latest import Derived
 
 from .models import (
     DEFAULT_CLUSTER,
@@ -256,8 +256,8 @@ class Subscriptions:
         self, key: ServiceKey, clusters: Sequence[str], where: InstancePredicate | None
     ) -> AsyncGenerator[AsyncIterator[ServiceInfo]]:
         """Follow `key` while the block runs; see `NamingClient.subscribe`."""
-        async with self._shared.join(key) as subscribed, aclosing(_follow(subscribed.values, clusters, where)) as infos:
-            yield infos
+        async with self._shared.join(key) as subscribed:
+            yield Derived(aiter(subscribed.values), _selections(clusters, where))
 
     async def read(self, key: ServiceKey) -> ServiceInfo:
         """Return every instance of a service: the value of a followed one, else as `LocalData.read` reads it.
@@ -304,13 +304,16 @@ class Subscriptions:
         close_all(self._shared.values())
 
 
-async def _follow(
-    values: Latest[ServiceInfo], clusters: Sequence[str], where: InstancePredicate | None
-) -> AsyncGenerator[ServiceInfo]:
+def _selections(clusters: Sequence[str], where: InstancePredicate | None) -> Callable[[ServiceInfo], list[ServiceInfo]]:
+    """The step of a Derived that selects from each ServiceInfo, and drops a selection whose instances did not change."""
     last: ServiceInfo | None = None
-    async with aclosing(aiter(values)) as infos:
-        async for info in infos:
-            selected = select(info, clusters, where=where)
-            if last is None or selected.instances != last.instances:
-                last = selected
-                yield selected
+
+    def step(info: ServiceInfo) -> list[ServiceInfo]:
+        nonlocal last
+        selected = select(info, clusters, where=where)
+        if last is not None and selected.instances == last.instances:
+            return []
+        last = selected
+        return [selected]
+
+    return step

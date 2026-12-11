@@ -1,5 +1,4 @@
 import logging
-from contextlib import aclosing
 from functools import partial
 
 import anyio
@@ -96,10 +95,9 @@ def _key(name: str) -> StorageKey:
 
 
 async def _read(followed: Followed[str | None], expected: str) -> None:
-    async with aclosing(aiter(followed.values)) as values:
-        async for value in values:
-            if value == expected:
-                return
+    async for value in followed.values:
+        if value == expected:
+            return
 
 
 @pytest.mark.parametrize("failing", ["read", "show"])

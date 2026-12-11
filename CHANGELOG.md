@@ -28,14 +28,18 @@ User-visible changes to asyncnacos are recorded here.
   `namespace` and `storage` for `ConfigClient` and `NamingClient`.
 - Username and password or access-key authentication, static server lists or
   an address server, TLS, local snapshots and failover files.
+  `PasswordAuth.username` gives the user name, never the password.
 - Recovery from a server that does not answer: watches, subscriptions,
   registrations and fuzzy watches are restored after each reconnection. A
   request that fails is retried with a backoff, and one that got no answer or
   was refused is synced once more 3 minutes later, in case the server acted on
   it. One that the server refuses is retried on its own for 3 minutes, then,
-  with a warning, every 3 minutes while it is still wanted. A request for a lock whose
-  outcome is unknown is undone in the background, so that the lock it may have
-  taken is released.
+  with a warning, every 3 minutes while it is still wanted. A request for a
+  lock whose outcome is unknown is undone in the background, so that the lock
+  it may have taken is released.
+- The iterators of `watch`, `subscribe` and `fuzzy_watch` read as
+  `asyncio.Queue.get` does: a wait for the next value that is cancelled, as by
+  a timeout around `anext`, loses nothing, and the iteration goes on.
 - `UnansweredError`, an `UnavailableError` for a request that was sent and got
   no answer, so that the server may have handled it; `publish` with `cas_md5`
   raises it rather than sending the request again.

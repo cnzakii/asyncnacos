@@ -115,6 +115,17 @@ async def test_a_cas_publish_creates_a_missing_configuration(
     assert item.content == "a"
 
 
+async def test_a_cas_publish_with_no_md5_conflicts_with_an_existing_configuration(
+    nacos_server: NacosServer, credentials: PasswordAuth | None, group: str
+) -> None:
+    with anyio.fail_after(20):
+        async with _client(nacos_server, credentials) as config:
+            await config.publish("d", "a", group=group)
+            with pytest.raises(ConflictError, match="has changed"):
+                await config.publish("d", "b", group=group, cas_md5="0")
+            await config.remove("d", group=group)
+
+
 async def test_removing_a_missing_configuration_succeeds(
     nacos_server: NacosServer, credentials: PasswordAuth | None, group: str
 ) -> None:
