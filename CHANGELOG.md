@@ -2,7 +2,7 @@
 
 User-visible changes to asyncnacos are recorded here.
 
-## [Unreleased]
+## [0.1.0] - 2026-12-11
 
 ### Added
 
