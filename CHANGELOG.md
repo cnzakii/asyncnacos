@@ -2,6 +2,14 @@
 
 User-visible changes to asyncnacos are recorded here.
 
+## [Unreleased]
+
+### Fixed
+
+- A release that the server keeps refusing is given up with the refusal in its
+  warning even when its last retry comes after its deadline, as on a busy
+  machine, rather than with a warning that leaves the refusal out.
+
 ## [0.1.0] - 2026-12-11
 
 ### Added

@@ -62,12 +62,25 @@ class _Key(Generic[V]):
         busy: Whether a request for the key is on its way.
         delays: The delays of its next retries while its syncs fail, else None.
         failing: What the last sync of the key failed to do, as it was logged, if the server refused it.
+        refusal: What the server refused the key with, if that was the last failure of its syncs.
         last: The last wanted value that a sync of the key started with.
         asked: The callers that await the answer to the request on its way.
         waiters: The callers that await the answer to the next one.
     """
 
-    __slots__ = ("asked", "busy", "delays", "doubt", "due", "failing", "last", "patience", "until", "waiters")
+    __slots__ = (
+        "asked",
+        "busy",
+        "delays",
+        "doubt",
+        "due",
+        "failing",
+        "last",
+        "patience",
+        "refusal",
+        "until",
+        "waiters",
+    )
 
     def __init__(self) -> None:
         self.due = -math.inf
@@ -77,6 +90,7 @@ class _Key(Generic[V]):
         self.busy = False
         self.delays: Iterator[float] | None = None
         self.failing: str | None = None
+        self.refusal: Exception | None = None
         self.last: V | None = None
         self.asked: list[_Waiter] = []
         self.waiters: list[_Waiter] = []
@@ -261,7 +275,10 @@ class Reconciler(Generic[K, V]):
             if state.busy:
                 continue
             if state.until <= now and key not in self._wanted:
-                if state.delays is not None:
+                if state.refusal is not None:
+                    # Its retry came too late, as on a busy machine: it is given up as _refused would have.
+                    self._give_up(state.refusal, f"{self._release} for {key!r}")
+                elif state.delays is not None:
                     _logger.warning("Gave up trying to %s for %r, which the server keeps no longer", self._release, key)
                 self._forget(key)
             elif state.due <= now:
@@ -339,7 +356,7 @@ class Reconciler(Generic[K, V]):
     def _done(self, key: K, *, released: bool) -> None:
         """Plan the next sync of `key` after one that succeeded."""
         state = self._answered(key, None)
-        state.delays, state.patience = None, math.inf
+        state.delays, state.patience, state.refusal = None, math.inf, None
         recovered = sorted(self._down)
         self._down.clear()
         # The release of a key that could not be held is no recovery.
@@ -373,19 +390,22 @@ class Reconciler(Generic[K, V]):
             state.doubt = max(state.doubt, state.patience)
         state.delays = state.delays or self._backoff.delays()
         delay = next(state.delays)
-        state.failing = action
+        state.failing, state.refusal = action, error
         if now + delay < min(state.patience, state.until):
             log_failure(error, action, delay, repeated=told)
             state.due = min(state.due, now + delay)
             return
 
-        action = f"{action}, which the server keeps refusing"
         if key in self._wanted or state.due <= now:
-            log_failure(error, action, RESYNC, repeated=False)
+            log_failure(error, f"{action}, which the server keeps refusing", RESYNC, repeated=False)
             state.due = min(state.due, now + RESYNC)
         else:
-            log_failure(error, f"{action}; giving up", None, repeated=False)
+            self._give_up(error, action)
             self._forget(key)
+
+    @staticmethod
+    def _give_up(error: Exception, action: str) -> None:
+        log_failure(error, f"{action}, which the server keeps refusing; giving up", None, repeated=False)
 
     def _unanswered(self, keys: Sequence[K], error: UnavailableError, action: str) -> None:
         """Plan one retry of `keys`, whose request no server answered, so that they stay together."""
@@ -394,7 +414,7 @@ class Reconciler(Generic[K, V]):
         delay = next(delays)
         for key in keys:
             state = self._unsent(key)
-            state.delays = delays
+            state.delays, state.refusal = delays, None
             if isinstance(error, UnansweredError):
                 state.doubt = now + RESYNC
             state.due = min(state.due, now + delay)
