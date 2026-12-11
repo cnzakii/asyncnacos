@@ -3,7 +3,7 @@
 import logging
 from base64 import b64encode
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
-from contextlib import AsyncExitStack, aclosing, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from urllib.parse import unquote, urlsplit
 
 import anyio
@@ -74,7 +74,7 @@ class AddressServer:
             await stack.enter_async_context(
                 background(_poll, http, self._url, self._headers, self._timeout, self._refresh, latest)
             )
-            yield await stack.enter_async_context(aclosing(aiter(latest)))
+            yield aiter(latest)
 
     def __repr__(self) -> str:
         return f"AddressServer({self._url.partition('?')[0]!r}, refresh={self._refresh})"

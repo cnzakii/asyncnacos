@@ -1,13 +1,19 @@
-"""Latest, a value that readers follow without falling behind."""
+"""Latest, a value that readers follow without falling behind, and Derived, what a step makes of its values.
 
-from collections.abc import AsyncGenerator
-from typing import Generic, TypeVar
+Both read as `asyncio.Queue.get` does: a wait that is cancelled, as by a timeout around `anext`, reads nothing, and
+the reader goes on with the next `anext`. An async generator could not, since a cancellation ends it.
+"""
+
+from collections import deque
+from collections.abc import AsyncIterator, Callable, Iterable
+from typing import Generic, Self, TypeVar
 
 import anyio
 
-__all__ = ["Latest"]
+__all__ = ["Derived", "Latest"]
 
 T = TypeVar("T")
+U = TypeVar("U")
 
 
 class Latest(Generic[T]):
@@ -22,6 +28,7 @@ class Latest(Generic[T]):
         self._value = value
         self._version = 0
         self._closed = False
+        self._error: Exception | None = None
         self._changed = anyio.Event()
 
     @property
@@ -39,18 +46,55 @@ class Latest(Generic[T]):
         changed, self._changed = self._changed, anyio.Event()
         changed.set()
 
-    def close(self) -> None:
-        """End every iteration once it has read the current value."""
-        self._closed = True
+    def close(self, error: Exception | None = None) -> None:
+        """End every iteration once it has read the current value, by raising `error` if it is given."""
+        if not self._closed:
+            self._closed, self._error = True, error
         self._changed.set()
 
-    async def __aiter__(self) -> AsyncGenerator[T]:
-        seen = self._version
-        yield self._value
-        while True:
-            while self._version == seen and not self._closed:
-                await self._changed.wait()
-            if self._version == seen:
-                return
-            seen = self._version
-            yield self._value
+    def __aiter__(self) -> "_Reader[T]":
+        return _Reader(self)
+
+
+class _Reader(Generic[T]):
+    """One iteration of a Latest: the version it read last, which only a read that returns moves."""
+
+    def __init__(self, latest: Latest[T]) -> None:
+        self._latest = latest
+        self._seen = -1
+
+    def __aiter__(self) -> Self:
+        return self
+
+    async def __anext__(self) -> T:
+        latest = self._latest
+        while self._seen == latest._version and not latest._closed:
+            await latest._changed.wait()
+        if self._seen == latest._version:
+            if latest._error is not None:
+                raise latest._error
+            raise StopAsyncIteration
+        self._seen = latest._version
+        return latest._value
+
+
+class Derived(Generic[T, U]):
+    """The values that `step` makes of each value of `source`, none or several, read one at a time.
+
+    It reads as safely as `source`: the read of `source` is its only wait, and nothing waits between that read
+    and the return of the first value `step` made of it, so a cancellation loses no value. `step` may keep
+    state between calls, such as the last value it made.
+    """
+
+    def __init__(self, source: AsyncIterator[T], step: Callable[[T], Iterable[U]]) -> None:
+        self._source = source
+        self._step = step
+        self._pending: deque[U] = deque()
+
+    def __aiter__(self) -> Self:
+        return self
+
+    async def __anext__(self) -> U:
+        while not self._pending:
+            self._pending.extend(self._step(await anext(self._source)))
+        return self._pending.popleft()

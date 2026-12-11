@@ -3,7 +3,7 @@
 import inspect
 import itertools
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
-from contextlib import aclosing, asynccontextmanager
+from contextlib import asynccontextmanager
 from types import MappingProxyType
 from typing import Any, TypeVar, cast
 
@@ -123,10 +123,9 @@ class FakeRpc:
     ) -> list[Request[R]]:
         """Wait until `count` requests of `message_type` have been received in total, and return them all."""
         with anyio.fail_after(timeout):
-            async with aclosing(aiter(self._count)) as counts:
-                async for _ in counts:
-                    if len(found := self.sent_of(message_type)) >= count:
-                        return found
+            async for _ in self._count:
+                if len(found := self.sent_of(message_type)) >= count:
+                    return found
         raise AssertionError("FakeRpc stopped counting")
 
     def connect(self, *, abilities: Mapping[str, bool] | None = None) -> FakeSession:
@@ -194,10 +193,9 @@ class FakeRpc:
 
     async def sessions(self) -> AsyncGenerator[Session]:
         """Iterate over the current session and each new one; see `Rpc.sessions`."""
-        async with aclosing(aiter(self._current)) as sessions:
-            async for session in sessions:
-                if session is not None:
-                    yield session
+        async for session in self._current:
+            if session is not None:
+                yield session
 
     async def abilities(self) -> Mapping[str, bool]:
         """Return the abilities of the current session, waiting for one; see `Rpc.abilities`."""
@@ -206,10 +204,9 @@ class FakeRpc:
         raise UnavailableError(f"No session within {self._timeout} s")
 
     async def _wait_session(self) -> FakeSession:
-        async with aclosing(aiter(self._current)) as sessions:
-            async for session in sessions:
-                if session is not None:
-                    return session
+        async for session in self._current:
+            if session is not None:
+                return session
         raise UnavailableError("FakeRpc is closed")
 
     async def _answer(self, session: FakeSession, sent: Sent) -> Response:

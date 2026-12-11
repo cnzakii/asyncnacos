@@ -3,7 +3,7 @@
 import hashlib
 import logging
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from contextlib import aclosing, asynccontextmanager
+from contextlib import asynccontextmanager
 from functools import partial
 from typing import NoReturn
 
@@ -211,8 +211,8 @@ class Watches:
     @asynccontextmanager
     async def watch(self, key: ConfigKey) -> AsyncGenerator[AsyncIterator[ConfigItem | None]]:
         """Follow `key` while the block runs; see `ConfigClient.watch`."""
-        async with self._shared.join(key) as watched, aclosing(aiter(watched.values)) as values:
-            yield values
+        async with self._shared.join(key) as watched:
+            yield aiter(watched.values)
 
     def changed(self, key: ConfigKey) -> None:
         """Have the server asked about `key`, which a push says changed; never waits."""

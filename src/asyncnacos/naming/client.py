@@ -305,7 +305,8 @@ class NamingClient:
 
         The iterator yields the current selection first, then each selection whose instances differ from the
         last one yielded, an empty one included. A reader that falls behind skips to the latest selection. The
-        iteration ends when the client closes.
+        iteration ends when the client closes. A wait for the next selection that is cancelled, as by a timeout,
+        loses nothing, and the iteration goes on.
 
         Failover data of the service wins over the server, and a change to it is seen within 5 seconds. Once it
         is deleted, the iteration returns to the server value, or keeps the failover value until the server sends
@@ -368,7 +369,8 @@ class NamingClient:
         Needs Nacos 3. A pattern is exact, `*`, `prefix*`, `*suffix` or `*infix*`. The iterator yields an `added`
         event for each matching service the server reports, then `added` and `removed` events as services start
         and stop matching. A reader that falls behind gets at most one pending event per service, and none for a
-        service that came and went meanwhile. The iteration ends when the client closes.
+        service that came and went meanwhile. The iteration ends when the client closes. A wait for the next
+        event that is cancelled, as by a timeout, loses nothing, and the iteration goes on.
 
         Watches of one pattern share one watch on the server, which is watched again after each reconnection. If
         the client reconnects to a server that cannot keep the watch, the iteration raises; a watch started

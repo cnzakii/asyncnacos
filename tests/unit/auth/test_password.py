@@ -277,3 +277,9 @@ def _server_answering(answers: list[Route]) -> FakeHttp:
 
 async def test_the_repr_of_the_signer_hides_the_token() -> None:
     assert repr(_Token("secret-token", 5.0)) == "_Token(...)"
+
+
+def test_the_username_is_exposed_and_the_password_is_not() -> None:
+    auth = PasswordAuth("u", "secret")
+
+    assert (auth.username, "secret" in repr(auth), hasattr(auth, "password")) == ("u", False, False)

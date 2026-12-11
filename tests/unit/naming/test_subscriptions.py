@@ -84,6 +84,23 @@ async def test_a_subscription_yields_the_subscribed_value_then_each_pushed_chang
     )
 
 
+async def test_a_subscription_whose_wait_timed_out_yields_the_next_change() -> None:
+    fake = FakeRpc()
+    server = FakeNamingServer(fake)
+    server.services[("g", "orders")] = [_A]
+    fake.connect()
+
+    with anyio.fail_after(5):
+        async with _subscriptions(fake) as subscriptions, subscriptions.subscribe(_KEY, (), None) as infos:
+            await anext(infos)
+            with anyio.move_on_after(0.05) as waiting:
+                await anext(infos)
+            subscriptions.pushed(_push(_B, last_ref_time=2))
+            changed = await anext(infos)
+
+    assert (waiting.cancelled_caught, _ips(changed)) == (True, ["10.0.0.2"])
+
+
 async def test_a_push_older_than_the_value_held_is_dropped() -> None:
     fake = FakeRpc()
     server = FakeNamingServer(fake)

@@ -2,7 +2,7 @@
 
 import logging
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Hashable, Iterable
-from contextlib import aclosing, asynccontextmanager
+from contextlib import asynccontextmanager
 from typing import Any, Generic, Literal, Protocol, TypeVar
 
 import msgspec
@@ -12,7 +12,7 @@ from asyncnacos.protocol import PUBLIC_NAMESPACE, Request, Resource
 from asyncnacos.protocol.abilities import FUZZY_WATCH
 from asyncnacos.transport.rpc import Rpc, Session
 from asyncnacos.utils.backoff import Backoff
-from asyncnacos.utils.latest import Latest
+from asyncnacos.utils.latest import Derived, Latest
 
 from .shared import SharedEntries
 
@@ -85,7 +85,6 @@ class Matches(Generic[K]):
     def __init__(self) -> None:
         self.initialized = False
         self._keys: Latest[frozenset[K]] = Latest(frozenset())
-        self._error: NacosError | None = None
 
     @property
     def keys(self) -> frozenset[K]:
@@ -98,28 +97,30 @@ class Matches(Generic[K]):
 
     def fail(self, error: NacosError) -> None:
         """End every reading, present and future, with `error` once it has read the current keys."""
-        self._error = error
-        self._keys.close()
+        self._keys.close(error)
 
     def close(self) -> None:
         """End every reading, present and future, once it has read the current keys."""
         self._keys.close()
 
-    async def events(self) -> AsyncGenerator[tuple[ChangeKind, K]]:
-        """Yield an `added` event for each key that matches, then an event for each later change, sorted by key.
+    def events(self) -> AsyncIterator[tuple[ChangeKind, K]]:
+        """Iterate over an `added` event for each key that matches, then an event for each later change, by key.
+
+        A cancelled wait for the next event loses none; see `Derived`.
 
         Raises:
             NacosError: The error given to `fail`, after the events of the keys read before it.
         """
         known: frozenset[K] = frozenset()
-        async for keys in self._keys:
-            for key in sorted(keys - known):
-                yield "added", key
-            for key in sorted(known - keys):
-                yield "removed", key
+
+        def changes(keys: frozenset[K]) -> list[tuple[ChangeKind, K]]:
+            nonlocal known
+            added: list[tuple[ChangeKind, K]] = [("added", key) for key in sorted(keys - known)]
+            removed: list[tuple[ChangeKind, K]] = [("removed", key) for key in sorted(known - keys)]
             known = keys
-        if self._error is not None:
-            raise self._error
+            return added + removed
+
+        return Derived(aiter(self._keys), changes)
 
 
 class Matched(msgspec.Struct, Generic[K], frozen=True, kw_only=True, order=True):
@@ -248,8 +249,8 @@ class FuzzyWatches(Generic[K, E]):
             NacosError: On entering, the server refused the watch or did not answer.
         """
         key = server_pattern(self._namespace, group, name)
-        async with self._shared.join(key) as matches, aclosing(self._events(matches)) as events:
-            yield events
+        async with self._shared.join(key) as matches:
+            yield Derived(matches.events(), lambda change: [self._dialect.event(change[0], change[1].key)])
 
     def apply_sync(self, watched: str, sync_type: str | None, changes: Iterable[tuple[str | None, str | None]]) -> None:
         """Apply a batch of `(kind, raw key)` that match a pattern, or the end of its first batches; never waits."""
@@ -290,11 +291,6 @@ class FuzzyWatches(Generic[K, E]):
         """End the iteration of every fuzzy watch, as the client closes."""
         for matches in self._shared.values():
             matches.close()
-
-    async def _events(self, matches: Matches[Matched[K]]) -> AsyncGenerator[E]:
-        async with aclosing(matches.events()) as events:
-            async for kind, matched in events:
-                yield self._dialect.event(kind, matched.key)
 
     async def _request(
         self, session: Session, pattern: str, watch_type: str, received: list[str] | None, *, initializing: bool

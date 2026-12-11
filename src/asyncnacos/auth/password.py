@@ -156,6 +156,11 @@ class PasswordAuth:
         self._password = password
         self._min_relogin = min_relogin
 
+    @property
+    def username(self) -> str:
+        """The Nacos user name; the password is not exposed."""
+        return self._username
+
     @asynccontextmanager
     async def login(
         self,
