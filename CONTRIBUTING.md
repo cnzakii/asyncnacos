@@ -98,7 +98,7 @@ agree that your contribution is licensed under the project's
 
 Maintainers release from `main`. A release pull request sets `__version__` in
 `src/asyncnacos/__init__.py` and moves the changelog entries under
-`## [X.Y.Z] - YYYY-MM-DD`; after it merges, tag the merge commit:
+`## [X.Y.Z] - YYYY-MM-DD`, dated in UTC; after it merges, tag the merge commit:
 
 ```console
 git tag -a vX.Y.Z -m "vX.Y.Z"
