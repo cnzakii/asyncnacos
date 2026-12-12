@@ -75,7 +75,8 @@ async def connect_grpc(
         tls: TLS settings, or None for plaintext channels.
         timeout: Seconds that entering waits for the first connection, and the default time limit of a request,
             retries included.
-        backoff: The delays between rounds of failed connection attempts.
+        backoff: The delays between rounds of failed connection attempts, and between the requests that a server
+            answers busy.
         keepalive: Seconds without traffic after which the connection is health checked.
         port_offset: Added to the port of a server address to get its gRPC port.
         labels: Extra labels of the connection setup; `source`, `module` and `tls.enable` are always set.
@@ -98,7 +99,7 @@ async def connect_grpc(
         async with background(_supervise, settings, handle, servers, current, backoff, keepalive):
             if await _ready(current, timeout) is None:
                 raise UnavailableError(f"No {module} server was ready within {timeout} s")
-            yield _GrpcRpc(current, signer, timeout)
+            yield _GrpcRpc(current, signer, timeout, backoff)
             live = current.value
             if live is not None:
                 await live.close()
@@ -109,10 +110,13 @@ async def connect_grpc(
 class _GrpcRpc:
     """The Rpc of `connect_grpc`, which follows the connection that the supervisor publishes."""
 
-    def __init__(self, current: Latest[Connection | None], signer: Signer | None, timeout: float) -> None:
+    def __init__(
+        self, current: Latest[Connection | None], signer: Signer | None, timeout: float, backoff: Backoff
+    ) -> None:
         self._current = current
         self._signer = signer
         self._timeout = timeout
+        self._backoff = backoff
 
     async def request(
         self,
@@ -134,10 +138,15 @@ class _GrpcRpc:
         unknown: Connection | None = None
         # Whether an attempt was sent that no server answered: such a request may have been handled all the same.
         sent = False
+        # The answers of a busy server are no failed attempts: it is asked again after each delay of the backoff.
+        busy = self._backoff.delays()
+        attempt = 0
+        pause = 0.0
         with anyio.move_on_after(limit):
-            for attempt in range(_RETRIES + 1):
-                if attempt:
-                    await anyio.sleep(min(_RETRY_DELAY, limit / 3))
+            while attempt <= _RETRIES:
+                if pause:
+                    await anyio.sleep(pause)
+                pause = min(_RETRY_DELAY, limit / 3)
                 try:
                     connection = await _connection(self._current, unknown)
                 except UnavailableError as exc:
@@ -152,13 +161,23 @@ class _GrpcRpc:
                     if not idempotent:
                         break
                     _logger.debug("%s failed on attempt %d: %s", type(message).__name__, attempt + 1, failure)
+                    attempt += 1
                     continue
-                if self._known(connection, response):
+                if not self._known(connection, response):
+                    # A server that no longer knows the connection has not handled this attempt.
+                    sent = before
+                    failure = f"{connection.address} no longer knows the connection"
+                    unknown = connection
+                    attempt += 1
+                    continue
+                try:
                     return check_response(message, response)
-                # A server that no longer knows the connection has not handled this attempt.
-                sent = before
-                failure = f"{connection.address} no longer knows the connection"
-                unknown = connection
+                except UnavailableError as exc:
+                    # Only a busy server answers so, which has not handled this attempt.
+                    sent = before
+                    failure = f"{connection.address} is busy: {exc.message}"
+                    pause = next(busy)
+                    _logger.debug("%s found %s busy: %s", type(message).__name__, connection.address, exc.message)
         if sent:
             raise UnansweredError(
                 f"{type(message).__name__} got no answer within {limit} s: {failure}; the server may have handled it"

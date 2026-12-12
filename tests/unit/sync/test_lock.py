@@ -100,7 +100,8 @@ def _lose(locks: _Locks, lease: SyncLease) -> None:
 
 
 def _hold_through_loss(client: SyncLockClient, locks: _Locks, *, then: Callable[[], None]) -> None:
-    with client.lock("k", ttl=0.3) as lease:
+    # Renewed every 0.5 s: a renewal sees the loss long before the TTL could run out.
+    with client.lock("k", ttl=1.5) as lease:
         _lose(locks, lease)
         then()
 
@@ -148,7 +149,7 @@ def test_losing_an_acquired_lease_turns_held_false_and_its_release_raises_lock_l
     locks = _Locks(nacos)
 
     with _client(nacos) as client:
-        lease = client.acquire("k", ttl=0.3)
+        lease = client.acquire("k", ttl=1.5)
         _lose(locks, lease)
         with pytest.raises(LockLostError, match="Lock k was lost: the server says"):
             lease.release()
@@ -162,7 +163,7 @@ def test_an_acquire_past_its_timeout_raises_timeout_error(nacos: FakeNacos) -> N
 
     with _client(nacos) as client:
         with pytest.raises(TimeoutError):
-            client.acquire("k", timeout=0.2)
+            client.acquire("k", timeout=1.0)
         assert locks.cancelled.wait(5)
         with pytest.raises(ValueError, match=r"\$\.timeout"):
             client.acquire("k", timeout=0)
@@ -208,7 +209,7 @@ def test_a_wait_past_the_timeout_raises_timeout_error_and_leaves_the_queue(nacos
     locks.holders["k"] = "other"
 
     with _client(nacos) as client:
-        with pytest.raises(TimeoutError), client.lock("k", timeout=0.2):
+        with pytest.raises(TimeoutError), client.lock("k", timeout=1.0):
             pass
         assert locks.cancelled.wait(5)
 

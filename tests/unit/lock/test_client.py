@@ -7,6 +7,7 @@ import pytest
 from support.fake_lock import ABILITIES, FakeLockServer, connected, open_locks
 from support.fake_nacos import PORT_OFFSET, FakeNacos
 from support.fake_rpc import FakeRpc, Sent
+from support.stateful import stall
 from support.tasks import library_tasks, wait_all_tasks_blocked
 
 from asyncnacos.exceptions import LockLostError, ServerError, UnansweredError, UnavailableError, UnsupportedError
@@ -27,7 +28,7 @@ from asyncnacos.protocol.messages.lock import (
 )
 from asyncnacos.utils.backoff import Backoff
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.virtual_clock]
 
 _FAST = Backoff(initial=0.01, maximum=0.05)
 _NOT_A_BOOL: Any = "no"
@@ -163,6 +164,28 @@ async def test_a_waiter_whose_session_ends_raises_unavailable_when_no_session_fo
                 await _wait_unless_unavailable(locks, unless=False)
 
     assert (server.operations, server.strays) == ([_ACQUIRE, _ACQUIRE], [])
+
+
+async def test_an_acquisition_without_a_wait_whose_time_ran_out_before_it_was_sent_says_so(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake, server = connected()
+
+    async def slow_check(self: Locks) -> None:
+        # The loop is blocked past the timeout of the acquisition, which a session is there for.
+        stall(1.5)
+
+    monkeypatch.setattr(Locks, "_check_supported", slow_check)
+
+    with anyio.fail_after(5):
+        async with open_locks(fake) as locks:
+            await wait_all_tasks_blocked()
+            with pytest.raises(
+                UnavailableError, match=r"^The time of the acquisition, 1\.0 s, ran out before"
+            ) as raised:
+                await locks.try_acquire("k", ttl=30.0)
+
+    assert (type(raised.value), server.operations) == (UnavailableError, [])
 
 
 async def test_waiters_keep_their_places_while_the_lock_is_held_past_their_wait_time() -> None:
@@ -539,14 +562,21 @@ async def test_an_acquisition_without_an_answer_is_released_and_tried_again_as_a
 async def test_an_acquisition_without_a_wait_raises_unavailable_once_the_timeout_passed_while_sessions_end() -> None:
     fake, server = connected()
 
-    async def end_the_session(request: LockOperationRequest) -> Response:
+    async def reconnect() -> None:
+        await anyio.sleep(0.015)
         fake.connect(abilities=ABILITIES)
+
+    async def end_the_session(request: LockOperationRequest) -> Response:
+        # The next session comes a while later, so that the timeout passes while the acquisition waits for one.
+        fake.drop()
+        task_group.start_soon(reconnect)
         return await server.operate(request)
 
     fake.answer(LockOperationRequest, end_the_session)
 
     with anyio.fail_after(5):
         async with (
+            anyio.create_task_group() as task_group,
             fake.open(_unanswered) as rpc,
             Locks(rpc, timeout=0.05, backoff=_FAST) as locks,
         ):
@@ -767,6 +797,8 @@ def test_the_constructor_validates_its_arguments(arguments: dict[str, Any], matc
         LockClient(servers=["127.0.0.1"], **arguments)
 
 
+# FakeNacos serves gRPC, which a VirtualLoop never polls.
+@pytest.mark.virtual_clock(False)
 async def test_the_entry_points_validate_their_arguments_before_sending(nacos: FakeNacos) -> None:
     with anyio.fail_after(5):
         async with _client(nacos) as client:
@@ -791,6 +823,8 @@ async def test_the_entry_points_validate_their_arguments_before_sending(nacos: F
     assert [name for name in nacos.received_types() if name.startswith("Lock")] == []
 
 
+# FakeNacos serves gRPC, which a VirtualLoop never polls.
+@pytest.mark.virtual_clock(False)
 async def test_the_client_acquires_and_releases_leases_without_a_block(nacos: FakeNacos) -> None:
     operations: list[LockOperation | None] = []
 
@@ -816,6 +850,8 @@ async def test_the_client_acquires_and_releases_leases_without_a_block(nacos: Fa
     )
 
 
+# FakeNacos serves gRPC, which a VirtualLoop never polls.
+@pytest.mark.virtual_clock(False)
 async def test_an_acquisition_that_the_server_did_not_take_asks_again_on_the_next_connection_and_undoes_nothing(
     nacos: FakeNacos,
 ) -> None:
@@ -837,6 +873,8 @@ async def test_an_acquisition_that_the_server_did_not_take_asks_again_on_the_nex
     assert (operations, len(nacos.connections)) == ([_ACQUIRE, _ACQUIRE, _RELEASE], 2)
 
 
+# FakeNacos serves gRPC, which a VirtualLoop never polls.
+@pytest.mark.virtual_clock(False)
 async def test_the_client_labels_its_connection_and_wakes_a_waiting_lock_on_a_notification(nacos: FakeNacos) -> None:
     acquisitions: list[LockInstance] = []
     queued, leave, acquired = anyio.Event(), anyio.Event(), anyio.Event()
@@ -860,6 +898,8 @@ async def test_the_client_labels_its_connection_and_wakes_a_waiting_lock_on_a_no
     assert [instance.waiter_retry for instance in acquisitions] == [False, True]
 
 
+# FakeNacos serves gRPC, which a VirtualLoop never polls.
+@pytest.mark.virtual_clock(False)
 async def test_lock_raises_unsupported_when_the_server_has_no_locks() -> None:
     async with FakeNacos(abilities={"supportPersistentInstanceByGrpc": True}) as nacos:
         with anyio.fail_after(5):
@@ -871,6 +911,8 @@ async def test_lock_raises_unsupported_when_the_server_has_no_locks() -> None:
     assert [name for name in nacos.received_types() if name.startswith("Lock")] == []
 
 
+# FakeNacos serves gRPC, which a VirtualLoop never polls.
+@pytest.mark.virtual_clock(False)
 async def test_a_method_outside_the_block_raises_runtime_error(nacos: FakeNacos) -> None:
     client = _client(nacos)
     with pytest.raises(RuntimeError, match="inside its async with block"):
@@ -885,6 +927,8 @@ async def test_a_method_outside_the_block_raises_runtime_error(nacos: FakeNacos)
         await client.try_acquire("k")
 
 
+# FakeNacos serves gRPC, which a VirtualLoop never polls.
+@pytest.mark.virtual_clock(False)
 async def test_entering_the_client_while_it_is_open_raises(nacos: FakeNacos) -> None:
     client = _client(nacos)
 
@@ -898,6 +942,8 @@ async def test_entering_the_client_while_it_is_open_raises(nacos: FakeNacos) -> 
     assert healthy
 
 
+# FakeNacos serves gRPC, which a VirtualLoop never polls.
+@pytest.mark.virtual_clock(False)
 async def test_closing_the_client_ends_its_tasks(nacos: FakeNacos) -> None:
     with anyio.fail_after(5):
         async with _client(nacos):
@@ -907,6 +953,8 @@ async def test_closing_the_client_ends_its_tasks(nacos: FakeNacos) -> None:
     assert tasks == []
 
 
+# FakeNacos serves gRPC, which a VirtualLoop never polls.
+@pytest.mark.virtual_clock(False)
 async def test_an_exception_of_the_block_reaches_the_caller_unwrapped(nacos: FakeNacos) -> None:
     with anyio.fail_after(5), pytest.raises(LookupError, match="mine"):
         async with _client(nacos):
@@ -915,6 +963,8 @@ async def test_an_exception_of_the_block_reaches_the_caller_unwrapped(nacos: Fak
     assert library_tasks() == []
 
 
+# FakeNacos serves gRPC, which a VirtualLoop never polls.
+@pytest.mark.virtual_clock(False)
 async def test_a_cancelled_client_releases_everything_at_once(nacos: FakeNacos) -> None:
     with anyio.fail_after(5):
         with anyio.CancelScope() as scope:
@@ -994,6 +1044,8 @@ def _queue_once(request: LockOperationRequest, acquisitions: list[LockInstance],
     return LockOperationResponse(result=True, lock_result=LockResult(success=True, reentrant_count=1))
 
 
+# FakeNacos serves gRPC, which a VirtualLoop never polls.
+@pytest.mark.virtual_clock(False)
 async def test_a_push_of_another_service_gets_no_answer(nacos: FakeNacos) -> None:
     with anyio.fail_after(5):
         async with _client(nacos):

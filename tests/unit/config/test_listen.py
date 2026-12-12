@@ -27,7 +27,7 @@ from asyncnacos.protocol.messages.config import (
     ConfigQueryRequest,
 )
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.virtual_clock]
 
 _KEY = ConfigKey(data_id="d", group="g")
 

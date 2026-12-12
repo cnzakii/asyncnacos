@@ -115,8 +115,9 @@ class Reconciler(Generic[K, V]):
 
       - UnavailableError, raised as itself or as UnansweredError, says that no server answered, which is no fault
         of the key: the key is retried with a backoff of its own for as long as it takes, and the failure is
-        logged without the key. After UnansweredError the request may still reach the server, even after those
-        that followed it, so the key is synced once more `RESYNC` seconds later.
+        logged without the key, and its recovery once every key it failed for was answered or forgotten. After
+        UnansweredError the request may still reach the server, even after those that followed it, so the key is
+        synced once more `RESYNC` seconds later.
       - Any other exception says that the server refused the key, which may be an error that passes: the key
         is retried with its backoff for `RESYNC` seconds at most, and synced once more at their end if a retry
         succeeded. After them it is given up with one warning: a released key is forgotten, and a wanted one
@@ -163,8 +164,9 @@ class Reconciler(Generic[K, V]):
         self._check = check
         # Every key that is wanted, awaits a sync or may still be held by the session.
         self._keys: dict[K, _Key[V]] = {}
-        # The actions logged as failing for want of an answer; the next sync that succeeds logs their recovery.
-        self._down: set[str] = set()
+        # The actions logged as failing for want of an answer, each with the keys still unanswered; the first sync
+        # that succeeds once none is left logs its recovery.
+        self._down: dict[str, set[K]] = {}
         self._wake = anyio.Event()
         self._limit = anyio.Semaphore(_IN_FLIGHT)
         self._serving = False
@@ -343,6 +345,8 @@ class Reconciler(Generic[K, V]):
         """End the request of `key` that the server answered, with `error` or well, and tell who awaited it."""
         state = self._keys[key]
         state.busy = False
+        for keys in self._down.values():
+            keys.discard(key)
         for waiter in state.asked:
             if error is not None and waiter.patient:
                 state.waiters.append(waiter)
@@ -357,8 +361,10 @@ class Reconciler(Generic[K, V]):
         """Plan the next sync of `key` after one that succeeded."""
         state = self._answered(key, None)
         state.delays, state.patience, state.refusal = None, math.inf, None
-        recovered = sorted(self._down)
-        self._down.clear()
+        # An action has recovered once every key that it failed for was answered, or forgotten.
+        recovered = sorted(action for action, keys in self._down.items() if not keys)
+        for action in recovered:
+            del self._down[action]
         # The release of a key that could not be held is no recovery.
         if state.failing == f"{self._release if released else self._action} for {key!r}":
             recovered.append(state.failing)
@@ -419,7 +425,7 @@ class Reconciler(Generic[K, V]):
                 state.doubt = now + RESYNC
             state.due = min(state.due, now + delay)
         log_failure(error, action, delay, repeated=action in self._down)
-        self._down.add(action)
+        self._down.setdefault(action, set()).update(keys)
 
     def _unsent(self, key: K) -> _Key[V]:
         """End the request of `key` without an answer: who awaited it awaits the next, ahead of who came since."""
@@ -432,6 +438,8 @@ class Reconciler(Generic[K, V]):
 
     def _forget(self, key: K) -> None:
         """Forget `key`, of which the server holds nothing, which settles it for who awaits it."""
+        for keys in self._down.values():
+            keys.discard(key)
         for waiter in self._keys.pop(key).waiters:
             waiter.done.set()
 

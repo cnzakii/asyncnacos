@@ -30,6 +30,7 @@ from asyncnacos.protocol.messages.connection import (
 )
 from asyncnacos.transport.address import Address
 from asyncnacos.transport.grpc import connect_grpc
+from asyncnacos.transport.grpc import connection as connection_module
 from asyncnacos.transport.rpc import PushHandler, Rpc, Session
 from asyncnacos.utils.backoff import Backoff
 from asyncnacos.utils.latest import Latest
@@ -68,6 +69,7 @@ def _connect(
     keepalive: float = 60.0,
     labels: Mapping[str, str] | None = None,
     signer: _Signer | None = None,
+    backoff: Backoff = FAST,
 ) -> AbstractAsyncContextManager[Rpc]:
     return connect_grpc(
         module="config",
@@ -76,7 +78,7 @@ def _connect(
         signer=signer or _Signer(),
         namespace="ns",
         timeout=timeout,
-        backoff=FAST,
+        backoff=backoff,
         keepalive=keepalive,
         port_offset=PORT_OFFSET,
         labels=labels,
@@ -302,6 +304,58 @@ async def test_a_request_on_a_session_that_fails_raises_unavailable_without_a_re
     # A server that no longer knows the connection did nothing; one whose connection dropped may have.
     assert type(raised.value) is (UnavailableError if cut == "unregistered" else UnansweredError)
     assert nacos.received_types().count("ConfigQueryRequest") == 1
+
+
+_BUSY = ConfigQueryResponse(result_code=500, error_code=400, message="requested file is being modified")
+
+
+async def test_a_busy_server_is_asked_again_on_the_same_connection_beyond_the_retries_of_failures(
+    nacos: FakeNacos,
+) -> None:
+    nacos.handle(ConfigQueryRequest, _Script(*[_BUSY] * 6))
+
+    with anyio.fail_after(5):
+        async with _connect([nacos.address]) as rpc:
+            response = await rpc.request(ConfigQueryRequest(), resource=_RESOURCE)
+
+    queries = [item.connection_id for item in nacos.received if isinstance(item.message, ConfigQueryRequest)]
+    assert response == ConfigQueryResponse(content="x")
+    assert queries == ["conn-1"] * 7
+
+
+async def test_a_server_still_busy_at_the_timeout_raises_unavailable_as_itself(nacos: FakeNacos) -> None:
+    nacos.handle(ConfigQueryRequest, lambda request, headers: _BUSY)
+    # The pause after the busy answer outlasts the timeout, which therefore ends no attempt on its way.
+    slow = Backoff(initial=60.0, maximum=60.0, jitter=0.0)
+
+    with anyio.fail_after(5):
+        async with _connect([nacos.address], backoff=slow) as rpc:
+            with pytest.raises(
+                UnavailableError, match=r"was not handled within 2\.0 s: .* is busy: .*modified"
+            ) as raised:
+                await rpc.request(ConfigQueryRequest(), resource=_RESOURCE)
+
+    # The server did nothing, which the exception says by its type.
+    assert type(raised.value) is UnavailableError
+    assert nacos.received_types().count("ConfigQueryRequest") == 1
+
+
+async def test_a_request_on_a_session_that_the_server_answers_busy_raises_unavailable_without_a_retry(
+    nacos: FakeNacos,
+) -> None:
+    nacos.handle(ConfigQueryRequest, _Script(_BUSY))
+
+    with anyio.fail_after(5):
+        async with _connect([nacos.address]) as rpc, aclosing(rpc.sessions()) as sessions:
+            session = await anext(sessions)
+            with pytest.raises(UnavailableError, match="being modified") as raised:
+                await rpc.request(ConfigQueryRequest(), resource=_RESOURCE, session=session)
+            # A busy server knows the session, which stays.
+            response = await rpc.request(ConfigQueryRequest(), resource=_RESOURCE, session=session)
+
+    queries = [item.connection_id for item in nacos.received if isinstance(item.message, ConfigQueryRequest)]
+    assert type(raised.value) is UnavailableError
+    assert (response, queries) == (ConfigQueryResponse(content="x"), ["conn-1", "conn-1"])
 
 
 async def test_sessions_yields_the_current_session_then_each_new_one(nacos: FakeNacos) -> None:
@@ -549,7 +603,11 @@ async def test_leaving_normally_answers_a_pending_push_and_closes_every_task(nac
     assert library_tasks() == []
 
 
-async def test_cancelling_releases_at_once_without_answering_a_pending_push(nacos: FakeNacos) -> None:
+async def test_cancelling_releases_at_once_without_answering_a_pending_push(
+    nacos: FakeNacos, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A wait for the answer would outlast the time limit below, however slow the machine.
+    monkeypatch.setattr(connection_module, "_CLOSE_TIMEOUT", 60.0)
     handling = anyio.Event()
 
     async def hang(request: Request[Any]) -> Response | None:
@@ -562,12 +620,9 @@ async def test_cancelling_releases_at_once_without_answering_a_pending_push(naco
                 server_side = await nacos.connected()
                 await server_side.send(ConfigChangeNotifyRequest(request_id="push-1"))
                 await handling.wait()
-                cancelled = anyio.current_time()
                 scope.cancel()
-        released = anyio.current_time() - cancelled
         await server_side.closed.wait()
 
-    assert released < 0.5
     assert "ConfigChangeNotifyResponse" not in nacos.received_types()
     assert library_tasks() == []
 
@@ -648,7 +703,7 @@ async def test_a_request_that_waits_for_a_connection_when_the_transport_closes_r
 
 async def test_abilities_raise_unavailable_when_no_session_comes_within_the_timeout(nacos: FakeNacos) -> None:
     with anyio.fail_after(5):
-        async with _connect([nacos.address], timeout=0.3) as rpc:
+        async with _connect([nacos.address], timeout=1.0) as rpc:
             async with aclosing(rpc.sessions()) as sessions:
                 session = await anext(sessions)
             nacos.refuse = True

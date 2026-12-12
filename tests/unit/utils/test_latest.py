@@ -4,7 +4,7 @@ from support.tasks import wait_all_tasks_blocked
 
 from asyncnacos.utils.latest import Derived, Latest
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.virtual_clock]
 
 
 async def test_reader_starts_with_current_value_and_skips_values_it_missed() -> None:

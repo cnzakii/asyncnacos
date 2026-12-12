@@ -383,6 +383,11 @@ with SyncLockClient(servers=["127.0.0.1:8848"]) as locks:
             publish(report)
 ```
 
+On Windows, run async clients on one event loop that stays open while the
+process uses them, not one `asyncio.run` per call: grpc.aio may stop completing
+the calls of the whole process after a loop that made calls has closed. The
+blocking clients take care of this themselves.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Report security issues as described in

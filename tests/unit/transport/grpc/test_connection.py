@@ -206,7 +206,11 @@ async def test_leaving_normally_waits_for_the_push_being_answered(nacos: FakeNac
     assert library_tasks() == []
 
 
-async def test_an_exception_releases_the_connection_without_waiting_for_a_push(nacos: FakeNacos) -> None:
+async def test_an_exception_releases_the_connection_without_waiting_for_a_push(
+    nacos: FakeNacos, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A wait for the answer would outlast the time limit below, however slow the machine.
+    monkeypatch.setattr(connection_module, "_CLOSE_TIMEOUT", 60.0)
     answering = anyio.Event()
 
     async def answer_never(request: Request[Any]) -> Response | None:
@@ -219,7 +223,7 @@ async def test_an_exception_releases_the_connection_without_waiting_for_a_push(n
             await answering.wait()
             raise LookupError
 
-    with anyio.fail_after(0.5), pytest.raises(LookupError):
+    with anyio.fail_after(5), pytest.raises(LookupError):
         await fail_while_answering()
     with anyio.fail_after(5):
         await nacos.connections[0].closed.wait()

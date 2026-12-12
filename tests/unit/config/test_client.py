@@ -353,6 +353,54 @@ async def test_the_client_labels_its_connection_and_answers_a_change_push_by_ref
     assert (connection.setup.labels or {}).get("AppName") == "orders"
 
 
+_BUSY = ConfigQueryResponse(
+    result_code=500, error_code=400, message="requested file is being modified, please try later."
+)
+
+
+async def test_get_reads_again_while_the_server_says_the_configuration_is_being_modified(nacos: FakeNacos) -> None:
+    answers = [_BUSY, _BUSY, ConfigQueryResponse(content="a", md5=md5("a"))]
+    nacos.handle(ConfigQueryRequest, lambda request, headers: answers.pop(0))
+
+    with anyio.fail_after(5):
+        # No storage, so no snapshot to fall back on.
+        async with ConfigClient(**client_args(nacos)) as config:
+            item = await config.get("d", group="g")
+
+    assert item == ConfigItem(data_id="d", group="g", content="a", md5=md5("a"))
+    assert nacos.received_types().count("ConfigQueryRequest") == 3
+
+
+async def test_a_watch_whose_read_after_a_change_finds_the_configuration_being_modified_yields_it_and_follows_on(
+    nacos: FakeNacos,
+) -> None:
+    contents = {"d": "a"}
+    # How many reads the server answers busy before the next one, after each change.
+    busy = [0]
+
+    def answer(request: ConfigQueryRequest, headers: object) -> Response:
+        if busy[0]:
+            busy[0] -= 1
+            return _BUSY
+        return ConfigQueryResponse(content=contents["d"], md5=md5(contents["d"]))
+
+    nacos.handle(ConfigQueryRequest, answer)
+    nacos.handle(ConfigBatchListenRequest, lambda request, headers: _listened(request, md5(contents["d"])))
+    seen: list[str | None] = []
+
+    with anyio.fail_after(5):
+        async with ConfigClient(**client_args(nacos)) as config, config.watch("d", group="g") as values:
+            seen.append((await anext(values) or _item("")).content)
+            connection = await nacos.connected()
+            for content in ("b", "c"):
+                contents["d"], busy[0] = content, 2
+                await connection.push(ConfigChangeNotifyRequest(data_id="d", group="g", tenant=""))
+                seen.append((await anext(values) or _item("")).content)
+
+    assert seen == ["a", "b", "c"]
+    assert busy == [0]
+
+
 async def test_closing_the_client_ends_its_watches_and_tasks(nacos: FakeNacos) -> None:
     nacos.handle(ConfigQueryRequest, lambda request, headers: ConfigQueryResponse(content="a", md5=md5("a")))
     nacos.handle(ConfigBatchListenRequest, lambda request, headers: ConfigChangeBatchListenResponse())

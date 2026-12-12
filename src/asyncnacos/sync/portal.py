@@ -2,13 +2,15 @@
 
 import asyncio
 import signal
+import sys
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterator
 from concurrent.futures import CancelledError, Future
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, ExitStack, contextmanager, suppress
+from contextvars import Context
 from functools import partial
 from types import FrameType, TracebackType
-from typing import Any, Generic, ParamSpec, Self, TypeVar
+from typing import Any, Generic, ParamSpec, Self, TypeVar, TypeVarTuple
 
 import anyio
 import anyio.lowlevel
@@ -17,15 +19,43 @@ from anyio.from_thread import BlockingPortal, start_blocking_portal
 
 from asyncnacos.utils.single import SingleEntry
 
-__all__ = ["Portal"]
+__all__ = ["EventLoop", "Portal"]
 
 P = ParamSpec("P")
 T = TypeVar("T")
+Ts = TypeVarTuple("Ts")
 
 _ExcInfo = tuple[type[BaseException] | None, BaseException | None, TracebackType | None]
 
 # How long the main thread blocks at a time while it waits for the event loop.
 _WAIT_SLICE = 0.05
+
+_Base = asyncio.ProactorEventLoop if sys.platform == "win32" else asyncio.SelectorEventLoop
+
+
+class EventLoop(_Base):
+    """The default event loop of the platform, which drops what another thread hands it once it has closed.
+
+    On Windows, grpc.aio hands the completion of each call to the loop that made it from a thread of its own,
+    also after that loop has closed, and the RuntimeError of a closed loop stops that thread, after which no gRPC
+    call of the process completes; see
+    grpc@v1.85.4:src/python/grpcio/grpc/_cython/_cygrpc/aio/completion_queue.pyx.pxi:117 and :178. A completion
+    that arrives after its loop closed belongs to a call that has ended, so dropping it loses nothing.
+    """
+
+    def call_soon_threadsafe(
+        self, callback: Callable[[*Ts], object], *args: *Ts, context: Context | None = None
+    ) -> asyncio.Handle:
+        try:
+            return super().call_soon_threadsafe(callback, *args, context=context)
+        except RuntimeError:
+            if not self.is_closed():
+                raise
+            return asyncio.Handle(callback, args, self, context)
+
+
+# Only Windows needs EventLoop; elsewhere the loop follows the event loop policy, such as that of uvloop.
+_PORTAL_OPTIONS: dict[str, Any] = {"loop_factory": EventLoop} if sys.platform == "win32" else {}
 
 
 def _result(future: Future[T]) -> T:
@@ -276,7 +306,7 @@ class Portal:
         with ExitStack() as stack:
             stack.enter_context(self._entry)
             with _WAITS.wait():
-                portal = stack.enter_context(start_blocking_portal("asyncio"))
+                portal = stack.enter_context(start_blocking_portal("asyncio", _PORTAL_OPTIONS))
                 stack.callback(portal.call, portal.stop, True)
                 opened = _Open(portal, portal.call(_Exits), portal.call(asyncio.get_running_loop))
                 stack.callback(portal.call, opened.exits.close)

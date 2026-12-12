@@ -3,7 +3,7 @@
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from typing import Any, Protocol, TypeVar
 
-from asyncnacos.exceptions import AuthError, ProtocolError, ServerError
+from asyncnacos.exceptions import AuthError, ProtocolError, ServerError, UnavailableError
 from asyncnacos.protocol import Request, Resource, Response
 
 __all__ = ["PushHandler", "Rpc", "Session", "Signer", "check_response"]
@@ -69,11 +69,12 @@ class Rpc(Protocol):
         """Send a request, signed for `resource`, and return its successful response.
 
         Without `session`, the request waits for a session and is sent again, all within the timeout, when the
-        transport fails and when the server no longer knows the connection, which is replaced first. A server that
-        no longer knows the connection has not handled the request, but one that the transport failed on may have,
-        so a request that is not `idempotent` is not sent again after a transport failure. With `session`, the
-        request goes on that session alone and is never sent again, so that a successful answer certainly came on
-        it.
+        transport fails, when the server no longer knows the connection, which is replaced first, and when the
+        server answers that it is busy, with one of the `busy_codes` of the response, after each delay of the
+        backoff in turn. Neither a server that no longer knows the connection nor a busy one has handled the
+        request, but one that the transport failed on may have, so a request that is not `idempotent` is not sent
+        again after a transport failure. With `session`, the request goes on that session alone and is never sent
+        again, so that a successful answer certainly came on it.
 
         The exception tells what became of the request, and every caller decides by it alone: an answer is
         returned; AuthError, ServerError and ProtocolError say that the server answered and refused; UnavailableError
@@ -96,9 +97,10 @@ class Rpc(Protocol):
         Raises:
             AuthError: The server refused the permission (error code 403).
             ServerError: The server answered with another failure; `code` holds its error code.
-            UnavailableError: The server did nothing: no session was ready within the timeout, or the transport is
-                closed. With `session`, at once when that session had closed or its server no longer knows it,
-                which closes it: such a session is over.
+            UnavailableError: The server did nothing: no session was ready within the timeout, the transport is
+                closed, or the server was still busy at the timeout. With `session`, at once when the server is
+                busy, and when that session had closed or its server no longer knows it, which closes it: such a
+                session is over.
             UnansweredError: The request was sent and its outcome is unknown: no answer came within the timeout,
                 or the session closed before the answer. Without `idempotent`, at once when the transport failed
                 after the request was sent.
@@ -128,11 +130,16 @@ def check_response(message: Request[R], response: Response) -> R:
 
     Raises:
         AuthError: The error code is 403.
+        UnavailableError: The error code is one of the `busy_codes` of the response: the server did nothing.
         ServerError: The result code is not 200.
         ProtocolError: The response is a success of another type than the one `message` names.
     """
     if response.error_code == _NO_RIGHT:
         raise AuthError(response.message or "The server refused the permission", code=response.error_code)
+    if not response.success and response.error_code in response.busy_codes:
+        raise UnavailableError(
+            response.message or f"{type(message).__name__} found the server busy", code=response.error_code
+        )
     if not response.success:
         raise ServerError(response.message or f"{type(message).__name__} failed", code=response.error_code)
     if not isinstance(response, message.response_type):

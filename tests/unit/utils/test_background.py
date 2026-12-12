@@ -3,7 +3,7 @@ import pytest
 
 from asyncnacos.utils.background import background
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.virtual_clock]
 
 
 async def test_the_task_runs_during_the_block_and_is_cancelled_at_exit():

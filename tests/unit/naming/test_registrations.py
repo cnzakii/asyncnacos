@@ -17,7 +17,7 @@ from asyncnacos.naming.registrations import Registrations
 from asyncnacos.protocol import Resource, Response
 from asyncnacos.protocol.messages import naming as wire
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.virtual_clock]
 
 _KEY = ServiceKey(service="orders", group="g")
 _HELD = ("g", "orders")

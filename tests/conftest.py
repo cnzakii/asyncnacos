@@ -1,14 +1,14 @@
 """Fixtures shared by the tests."""
 
-import asyncio
 import os
-import sys
 from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
 from hypothesis import HealthCheck, settings
 from support.fake_nacos import FakeNacos
+
+from asyncnacos.sync.portal import EventLoop
 
 # The property tests try the same examples on every run, so that CI never fails on an example it did not fail on
 # before. HYPOTHESIS_PROFILE=long searches much longer, with new examples each time.
@@ -25,17 +25,13 @@ settings.register_profile(
 )
 settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "default"))
 
-_Base = asyncio.ProactorEventLoop if sys.platform == "win32" else asyncio.SelectorEventLoop
 
+class _Loop(EventLoop):
+    """The event loop of each test: an EventLoop that also ignores the late gRPC completions of other loops.
 
-class _Loop(_Base):
-    """The event loop of each test, which ignores the late gRPC events meant for loops that closed before.
-
-    grpc.aio hands the completion of a cancelled call to the loop that made it, also after that loop closed, as
-    every test and every blocking client closes its own. Where the loops deliver the events, as on Linux and macOS,
-    the loop that handles them logs `RuntimeError: Event loop is closed`, which the test runner of AnyIO would raise
-    in whatever test runs next; the call had ended for its caller already, so nothing is lost. On Windows the
-    thread of grpc that delivers the events may stop on that error instead, see the unit job of the CI workflow.
+    On Linux and macOS a running loop hands grpc.aio's completions over, and one for the closed loop of a
+    blocking client raises `RuntimeError: Event loop is closed` in it, which the test runner of AnyIO would raise
+    in whatever test runs next. The call had ended already, so nothing is lost.
     """
 
     def call_exception_handler(self, context: dict[str, Any]) -> None:

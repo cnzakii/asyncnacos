@@ -256,7 +256,9 @@ class Lease:
         interval = min(self._ttl / 3, every)
         with self._renewal:
             if not renew:
-                await anyio.sleep(max(0.0, self._expires - anyio.current_time()))
+                # Checked again on waking, as a coarse clock may end the sleep a tick early.
+                while (left := self._expires - anyio.current_time()) > 0:
+                    await anyio.sleep(left)
                 self._expire()
                 return
             delay = interval

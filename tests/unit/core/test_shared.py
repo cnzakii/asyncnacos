@@ -13,7 +13,7 @@ from asyncnacos.exceptions import ServerError, UnansweredError, UnavailableError
 from asyncnacos.transport.rpc import Session
 from asyncnacos.utils.latest import Latest
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.virtual_clock]
 
 
 class _Lifecycle:
