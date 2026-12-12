@@ -19,7 +19,7 @@ from asyncnacos.protocol.messages.config import (
     ConfigFuzzyWatchSyncRequest,
 )
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.virtual_clock]
 
 _FUZZY = {"fuzzyWatch": True}
 _APPS = ConfigPattern(data_id="app*", group="g")

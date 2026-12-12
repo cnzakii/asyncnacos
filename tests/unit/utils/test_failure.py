@@ -6,7 +6,7 @@ import pytest
 from asyncnacos.exceptions import UnavailableError
 from asyncnacos.utils.failure import report_failure, report_recovery
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.virtual_clock]
 
 _LOGGER = "asyncnacos.utils.failure"
 

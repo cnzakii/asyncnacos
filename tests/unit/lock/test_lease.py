@@ -1,5 +1,4 @@
 import logging
-import time
 import traceback
 from collections import Counter
 from collections.abc import Callable
@@ -10,6 +9,7 @@ import pytest
 from support.fake_lock import ABILITIES, FakeLockServer, connected, open_locks
 from support.fake_rpc import FakeRpc
 from support.helpers import unanswered
+from support.stateful import stall
 from support.tasks import library_tasks, wait_all_tasks_blocked
 
 from asyncnacos.core import reconcile
@@ -29,7 +29,7 @@ from asyncnacos.protocol.messages.lock import (
 from asyncnacos.transport.rpc import Session
 from asyncnacos.utils.backoff import Backoff
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.virtual_clock]
 
 _RENEWAL = "asyncnacos.lock.lease.Lease._keep"
 _ACQUIRE, _RELEASE, _RENEW = LockOperation.ACQUIRE, LockOperation.RELEASE, LockOperation.RENEW
@@ -89,7 +89,7 @@ async def test_a_lease_whose_ttl_ran_out_while_the_loop_was_blocked_is_not_held_
             lease = await locks.acquire("k", ttl=0.2)
             before = lease.held
             # No task runs during a blocking call, so the client has not noticed the loss yet.
-            time.sleep(0.25)
+            stall(0.25)
             after = (lease.held, repr(lease))
             with pytest.raises(LockLostError, match=r"^Lock k was lost: its TTL ran out without renewal$"):
                 await lease.release()
@@ -121,6 +121,8 @@ async def test_a_block_cancelled_from_outside_is_renewed_and_may_lose_its_lease_
     assert (_RELEASE in server.operations, server.strays) == (False, [])
 
 
+# A VirtualLoop never waits for a thread.
+@pytest.mark.virtual_clock(False)
 async def test_held_may_be_read_from_another_thread() -> None:
     fake, _ = connected()
 
@@ -481,7 +483,7 @@ async def test_a_background_release_goes_on_for_the_ttl_after_the_last_renewal_s
         # A renewal without an answer may have given the lock its TTL again, on the server alone.
         if request.lock_operation_enum is _RENEW:
             return UnansweredError("no answer")
-        if request.lock_operation_enum is _RELEASE and time.monotonic() < refused_until:
+        if request.lock_operation_enum is _RELEASE and anyio.current_time() < refused_until:
             return ServerError("boom", code=500)
         return await server.operate(request)
 
@@ -491,7 +493,7 @@ async def test_a_background_release_goes_on_for_the_ttl_after_the_last_renewal_s
         async with open_locks(fake, renew_every=0.01) as locks:
             lease = await locks.acquire("k", ttl=1.0)
             # Until after the TTL of the acquisition ran out, and before that of the last renewal does.
-            refused_until = time.monotonic() + 1.2
+            refused_until = anyio.current_time() + 1.2
             await anyio.sleep(0.5)
             await lease.release()
             while server.holders:

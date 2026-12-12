@@ -1,6 +1,6 @@
 import pytest
 
-from asyncnacos.exceptions import AuthError, ProtocolError, ServerError
+from asyncnacos.exceptions import AuthError, ProtocolError, ServerError, UnavailableError
 from asyncnacos.protocol.messages.config import ConfigQueryRequest, ConfigQueryResponse
 from asyncnacos.protocol.messages.connection import ErrorResponse, HealthCheckResponse
 from asyncnacos.transport.rpc import check_response
@@ -36,3 +36,20 @@ def test_checked_raises_server_error_with_the_error_code(response) -> None:
 def test_checked_rejects_a_success_of_another_type() -> None:
     with pytest.raises(ProtocolError, match="ConfigQueryRequest was answered with a HealthCheckResponse"):
         check_response(ConfigQueryRequest(), HealthCheckResponse())
+
+
+def test_checked_raises_unavailable_as_itself_for_a_busy_code_of_the_response_type() -> None:
+    busy = ConfigQueryResponse(result_code=500, error_code=400, message="requested file is being modified")
+
+    with pytest.raises(UnavailableError, match="being modified") as caught:
+        check_response(ConfigQueryRequest(), busy)
+
+    # The server did nothing, which the exception says by its type.
+    assert (type(caught.value), caught.value.code) == (UnavailableError, 400)
+
+
+def test_checked_raises_server_error_for_a_code_that_another_response_type_does_not_call_busy() -> None:
+    with pytest.raises(ServerError) as caught:
+        check_response(ConfigQueryRequest(), ErrorResponse(result_code=500, error_code=400, message="invalid"))
+
+    assert caught.value.code == 400

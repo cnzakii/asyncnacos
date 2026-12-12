@@ -1,6 +1,6 @@
 """Message, Request, Response and the registry from message type names to classes."""
 
-from typing import Any, Generic, TypeVar, get_args
+from typing import Any, ClassVar, Generic, TypeVar, get_args
 
 import msgspec
 
@@ -38,7 +38,11 @@ class Response(Message, frozen=True):
         error_code: The Nacos error code of a failure, or 0.
         message: A description of a failure.
         request_id: The `request_id` of the Request this answers.
+        busy_codes: The error codes with which a response of this type says that the server did nothing and asks
+            to be asked again later; a class attribute, never encoded.
     """
+
+    busy_codes: ClassVar[frozenset[int]] = frozenset()
 
     result_code: int = 200
     error_code: int = 0

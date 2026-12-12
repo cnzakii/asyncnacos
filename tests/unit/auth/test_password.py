@@ -19,7 +19,7 @@ from asyncnacos.transport.http import HttpResponse
 from asyncnacos.transport.rpc import Signer
 from asyncnacos.utils.failure import report_recovery
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.virtual_clock]
 
 _A = Address("10.0.0.1")
 _B = Address("10.0.0.2")

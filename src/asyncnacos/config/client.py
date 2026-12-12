@@ -195,8 +195,10 @@ class ConfigClient:
     async def get(self, data_id: str, *, group: str = DEFAULT_GROUP) -> ConfigItem | None:
         """Read a configuration.
 
-        Failover data of the key wins over the server. When the server fails, for any reason but a refused
-        permission, the last snapshot of the key is returned instead. The filters read the result in reverse order.
+        Failover data of the key wins over the server. A server that answers that the configuration is being
+        written is asked again with the backoff within the timeout. When the server fails, for any reason but a
+        refused permission, the last snapshot of the key is returned instead. The filters read the result in
+        reverse order.
 
         Args:
             data_id: The data id: letters, digits and `_-.:`.
@@ -207,7 +209,8 @@ class ConfigClient:
 
         Raises:
             ValueError: `data_id` or `group` is invalid.
-            UnavailableError: No server answered and there is no snapshot of the key.
+            UnavailableError: No server answered, or the configuration was still being written at the timeout,
+                and there is no snapshot of the key.
             AuthError: The server refused the permission, whether or not there is a snapshot.
             ServerError: The server answered with another failure and there is no snapshot of the key.
         """

@@ -20,7 +20,7 @@ from asyncnacos.naming.subscriptions import Subscriptions, failover_info, local_
 from asyncnacos.protocol import Response
 from asyncnacos.protocol.messages import naming as wire
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.virtual_clock]
 
 _KEY = ServiceKey(service="orders", group="g")
 _STORED = local_key("public", _KEY)

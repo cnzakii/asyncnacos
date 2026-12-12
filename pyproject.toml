@@ -139,7 +139,10 @@ testpaths = ["tests"]
 pythonpath = ["tests"]
 strict_config = true
 strict_markers = true
-markers = ["nacos: needs the Nacos whose host:port ASYNCNACOS_TEST_NACOS holds"]
+markers = [
+    "nacos: needs the Nacos whose host:port ASYNCNACOS_TEST_NACOS holds",
+    "virtual_clock: runs an async unit test on a VirtualLoop, whose clock jumps to the next timer; False opts out",
+]
 strict_parametrization_ids = true
 strict_xfail = true
 filterwarnings = ["error"]

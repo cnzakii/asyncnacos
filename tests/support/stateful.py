@@ -9,7 +9,7 @@ import anyio
 from hypothesis import settings
 from hypothesis.stateful import RuleBasedStateMachine
 
-__all__ = ["STATEFUL", "AsyncMachine", "Refusals", "VirtualLoop"]
+__all__ = ["STATEFUL", "AsyncMachine", "Refusals", "VirtualLoop", "stall"]
 
 STATEFUL = settings(max_examples=max(400, 4 * settings().max_examples), stateful_step_count=40)
 """The settings of a machine, whose examples are sequences of rules: it takes more of them to search than values.
@@ -20,8 +20,9 @@ The 400 of the default profile find what a few rules reach; HYPOTHESIS_PROFILE=l
 T = TypeVar("T")
 Ts = TypeVarTuple("Ts")
 
-# More turns of the loop than the tasks of one rule ever need; a task that spins would take them all.
-_TURNS = 2_000
+# More turns of the loop than the tasks ever need between two moves of the clock, as 3001 watches starting at once
+# take; a task that spins takes them all, in under a second.
+_TURNS = 20_000
 
 
 class Refusals:
@@ -67,7 +68,7 @@ class _Jumps:
         loop = self._loop
         loop.turns += 1
         if loop.turns > _TURNS:
-            raise AssertionError(f"The tasks ran for {_TURNS} turns of the loop within one rule: one of them spins")
+            raise AssertionError(f"The tasks ran for {_TURNS} turns of the loop without the clock moving: one spins")
         if timeout == 0:
             return []
         if loop.waiting is not None and not loop.waiting.done():
@@ -90,7 +91,7 @@ class VirtualLoop(asyncio.SelectorEventLoop):
     clock fails instead of hanging.
 
     Attributes:
-        turns: How many times the loop has turned since this was last reset.
+        turns: How many times the loop has turned since the clock last moved, or this was reset.
         waiting: The future of the last `settled` call.
     """
 
@@ -115,6 +116,19 @@ class VirtualLoop(asyncio.SelectorEventLoop):
         # itself, since adding the difference back may round to just before it.
         loop: Any = self
         self._now = min(loop._scheduled[0].when(), self._now + timeout)
+        # The tasks waited for the clock, so they do not spin.
+        self.turns = 0
+
+    def stall(self, seconds: float) -> None:
+        """Move the clock `seconds` on at once, without running a timer: what a loop blocked that long sees."""
+        self._now += seconds
+
+
+def stall(seconds: float) -> None:
+    """Move the clock of the running VirtualLoop `seconds` on without running a timer, as a blocking call would."""
+    loop = asyncio.get_running_loop()
+    assert isinstance(loop, VirtualLoop), "stall needs a test marked virtual_clock"
+    loop.stall(seconds)
 
 
 class _Errors(logging.Handler):

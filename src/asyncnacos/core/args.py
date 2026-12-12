@@ -40,7 +40,8 @@ class ConnectionArgs(TypedDict):
             is given and `http` otherwise; set it when only one of gRPC and HTTP uses TLS.
         timeout: Seconds that entering waits for a connection, and the limit of each request, retries included;
             3.0 by default.
-        backoff: The delays between failed rounds of connection attempts and between retries of background work.
+        backoff: The delays between failed rounds of connection attempts, between retries of background work and
+            between the requests that a server answers busy, such as a read of a configuration being written.
         http: The transport of the login calls, which the caller keeps open around the client. None (the default)
             means an `HttpxTransport` that the client creates when `auth` is given; it ignores the proxy
             environment variables, so pass your own transport to use a proxy.

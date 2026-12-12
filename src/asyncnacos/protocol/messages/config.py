@@ -1,6 +1,6 @@
 """Messages of the configuration service."""
 
-from typing import TypeVar
+from typing import ClassVar, TypeVar
 
 import msgspec
 
@@ -84,7 +84,9 @@ class _ConfigRequest(Request[R], frozen=True):
 class ConfigQueryResponse(Response, frozen=True):
     """The answer to a ConfigQueryRequest.
 
-    The `result_code` of a missing configuration is 500 and its `error_code` 300.
+    The `result_code` of a missing configuration is 500 and its `error_code` 300. Error code 400 says that the
+    configuration is being written and asks for a later read; see
+    alibaba/nacos@3.3.1:config/src/main/java/com/alibaba/nacos/config/server/remote/ConfigQueryRequestHandler.java:211
 
     Attributes:
         content: The content.
@@ -95,6 +97,8 @@ class ConfigQueryResponse(Response, frozen=True):
         beta: Whether the content is a beta version.
         tag: The tag of the configuration.
     """
+
+    busy_codes: ClassVar[frozenset[int]] = frozenset({400})
 
     content: str | None = None
     encrypted_data_key: str | None = None

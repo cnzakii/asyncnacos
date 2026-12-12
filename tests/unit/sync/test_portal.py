@@ -12,7 +12,7 @@ from types import TracebackType
 import anyio
 import pytest
 
-from asyncnacos.sync.portal import _WAITS, Portal
+from asyncnacos.sync.portal import _WAITS, EventLoop, Portal
 from asyncnacos.utils.latest import Latest
 
 
@@ -511,3 +511,46 @@ def test_a_ctrl_c_handler_left_behind_by_an_interrupt_still_defers_the_next_wait
         wait()
 
     assert (waited, signal.getsignal(signal.SIGINT) is signal.default_int_handler) == (["after the signal"], True)
+
+
+def test_a_closed_event_loop_drops_what_another_thread_hands_it() -> None:
+    loop = EventLoop()
+    loop.close()
+    ran: list[int] = []
+    raised: list[BaseException] = []
+
+    def hand_over() -> None:
+        # As the thread of grpc.aio hands a call's completion to the loop that made it.
+        try:
+            loop.call_soon_threadsafe(ran.append, 1)
+        except BaseException as exc:
+            raised.append(exc)
+
+    thread = threading.Thread(target=hand_over)
+    thread.start()
+    thread.join(5)
+
+    assert (ran, raised) == ([], [])
+
+
+def test_a_portal_runs_on_an_event_loop_on_windows_alone() -> None:
+    with Portal(_Client(), name="Test") as portal:
+        loop = portal.call(_running_loop)
+
+    # Only Windows needs it, where grpc hands completions over from a thread of its own.
+    assert isinstance(loop, EventLoop) is (sys.platform == "win32")
+
+
+def test_an_open_event_loop_runs_what_another_thread_hands_it() -> None:
+    loop = EventLoop()
+    try:
+        loop.call_soon_threadsafe(loop.stop)
+        loop.run_forever()
+    finally:
+        loop.close()
+
+    assert not loop.is_running()
+
+
+async def _running_loop() -> asyncio.AbstractEventLoop:
+    return asyncio.get_running_loop()

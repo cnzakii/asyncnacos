@@ -19,7 +19,7 @@ from asyncnacos.protocol.messages.naming import (
     NamingFuzzyWatchSyncRequest,
 )
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.virtual_clock]
 
 _FUZZY = {"fuzzyWatch": True}
 _ORDERS = ServicePattern(service="order*", group="g")

@@ -387,6 +387,8 @@ class Locks:
                 if holdings is not None:
                     return holdings
             raise UnavailableError("The client closed")
+        if failure is None and self._holdings.value is not None:
+            failure = UnavailableError(f"The time of the acquisition, {self._timeout} s, ran out before it was sent")
         raise failure or UnavailableError(f"No server was connected within {self._timeout} s")
 
     async def _acquire(self, key: str, ttl: float, *, wait: bool, timeout: float | None = None) -> Lease | None:

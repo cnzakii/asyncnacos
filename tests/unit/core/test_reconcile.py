@@ -1,5 +1,4 @@
 import logging
-import time
 from collections.abc import AsyncGenerator, Iterable, Mapping
 from contextlib import asynccontextmanager
 
@@ -7,6 +6,7 @@ import anyio
 import pytest
 from support.fake_rpc import FakeSession
 from support.helpers import FAST
+from support.stateful import stall
 from support.tasks import wait_all_tasks_blocked
 
 from asyncnacos.core import reconcile
@@ -16,7 +16,7 @@ from asyncnacos.transport.rpc import Session
 from asyncnacos.utils.backoff import Backoff
 from asyncnacos.utils.latest import Latest
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.virtual_clock]
 
 _SLOW = Backoff(initial=60, maximum=60)
 _REFUSED = ServerError("refused", code=400)
@@ -250,6 +250,25 @@ async def test_while_no_server_answers_each_key_is_retried_with_its_backoff_and_
     ]
 
 
+async def test_a_failure_without_an_answer_recovers_only_once_every_key_it_failed_for_was_answered(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # All three keys are retried together; the first succeeds while the others still fail.
+    sync = _Sync(
+        {"a": [UnavailableError("down")], "b": [UnavailableError("down")] * 2, "c": [UnavailableError("down")] * 2}
+    )
+    reconciler = _reconciler(sync, {"a": 1, "b": 2, "c": 3}, backoff=Backoff(initial=0.04, maximum=0.04, jitter=0))
+
+    with caplog.at_level(logging.INFO):
+        await _serving(reconciler, FakeSession("s1", {}), sync, 8)
+
+    assert [key for _, key, _ in sync.calls] == ["a", "b", "c", "a", "b", "c", "b", "c"]
+    assert _reports(caplog) == [
+        (logging.WARNING, "Could not sync"),
+        (logging.INFO, "Recovered from the failures to sync"),
+    ]
+
+
 @pytest.mark.usefixtures("short_resync")
 @pytest.mark.parametrize(
     ("failure", "synced"),
@@ -369,7 +388,7 @@ async def test_a_refused_key_whose_retry_comes_after_its_time_ran_out_is_given_u
             await sync.ran(1)
             await wait_all_tasks_blocked()
             # The loop wakes for the retry only once its time has run out, as on a busy machine.
-            time.sleep(0.25)
+            stall(0.25)
             await reconciler.settled("other")
 
     assert len(sync.calls) == 1
