@@ -390,8 +390,10 @@ blocking clients take care of this themselves.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Report security issues as described in
-[SECURITY.md](SECURITY.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development and testing,
+[ARCHITECTURE.md](ARCHITECTURE.md) for the design, and
+[RELEASING.md](RELEASING.md) for releases. Report security issues as described
+in [SECURITY.md](SECURITY.md).
 
 ## License
 

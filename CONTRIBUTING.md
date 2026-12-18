@@ -54,16 +54,36 @@ newest release of each 3.x minor line, listed in `.github/workflows/ci.yml`.
 It also runs the unit tests with the lowest dependency versions that
 `pyproject.toml` allows.
 
+## Design
+
+[ARCHITECTURE.md](ARCHITECTURE.md) describes the product boundary, the map of
+the code, and the invariants every change keeps: the lifecycle of what the
+client holds, the four outcomes of a request, and the one failure policy of
+the `Reconciler`. Read it before a change that touches more than one module.
+
+- The API follows ordinary Python practice; protocol and behavior follow
+  official Nacos, as below.
+- Before 1.0, a wrong design is replaced, not kept beside its replacement.
+
+## Nacos as reference
+
+Official Nacos at its latest release, the server and its official clients, is
+the authority for protocol and behavior; link the upstream source or document
+a change relies on. In the `alibaba/nacos` source:
+
+- `api/src/main/proto/nacos_grpc_service.proto`, and the request and response
+  classes under `api/src/main/java/com/alibaba/nacos/api/**/remote`;
+- `common/src/main/java/com/alibaba/nacos/common/remote/client`, `client` and
+  `client-basic` for the services and authentication;
+- the server modules for what the server does.
+
+Cite a file as `alibaba/nacos@<tag>:<path>:<line>`. Behavior a real server
+shows outranks what its source suggests; confirm it against the servers of
+`tests/integration/compose.yaml`. `nacos-sdk-python` is observed practice and
+a list of defects to avoid, not a reference.
+
 ## Code and tests
 
-- Protocol and behavior follow official Nacos, its server and official clients
-  at their latest release; link the upstream source or document a change
-  relies on. The API follows ordinary Python practice.
-- Anything that holds state on the server or runs in the background belongs
-  to an `async with` block, its own or the client's, and server pushes are
-  read with `async for`. A failed call or block raises. Background work that
-  retries logs its failures; what it cannot recover from, such as a lost lock,
-  still raises.
 - Ruff and ty check the code; public APIs have Google-style docstrings that
   state their contract. Never log tokens, passwords or signatures.
 - Unit tests mirror `src/asyncnacos` under `tests/unit` and use the fakes in
@@ -79,33 +99,14 @@ It also runs the unit tests with the lowest dependency versions that
   server, exhaustively with `ASYNCNACOS_MODEL_EXHAUSTIVE=1`.
 - A counterexample that shows a bug is kept as a test, marked
   `xfail(strict=True)` with the bug as its reason, until the bug is fixed.
-- Before 1.0, a wrong design is replaced, not kept beside its replacement.
 
 ## Pull requests
 
-A pull request does one thing and includes:
+A pull request does one thing and fills in the pull request template. A public
+contract changes in one pull request: its runtime code, exports, docstrings,
+tests, README.md when the change shows there, and an entry under
+`## [Unreleased]` in CHANGELOG.md for anything a user would notice.
 
-- tests for the change;
-- updated docstrings, and README.md when the change shows there;
-- an entry under `## [Unreleased]` in CHANGELOG.md for anything a user would
-  notice.
-
-It is merged once CI passes and a maintainer approves it. By contributing, you
-agree that your contribution is licensed under the project's
-[MIT License](LICENSE).
-
-## Releases
-
-Maintainers release from `main`. A release pull request sets `__version__` in
-`src/asyncnacos/__init__.py` and moves the changelog entries under
-`## [X.Y.Z] - YYYY-MM-DD`, dated in UTC; after it merges, tag the merge commit:
-
-```console
-git tag -a vX.Y.Z -m "vX.Y.Z"
-git push origin vX.Y.Z
-```
-
-The tag checks the version and changelog, builds and smoke-tests the
-distributions, publishes them to PyPI and creates a GitHub release from the
-changelog section. Before 1.0, the minor version rises for new or incompatible
-behavior and the patch version for fixes.
+It is merged once CI passes and a maintainer approves it. Releases are
+described in [RELEASING.md](RELEASING.md). By contributing, you agree that your
+contribution is licensed under the project's [MIT License](LICENSE).
