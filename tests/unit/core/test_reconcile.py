@@ -58,9 +58,12 @@ def _reconciler(
     *,
     backoff: Backoff = FAST,
     refresh: bool = False,
+    interval: float | None = None,
     check: Check[str, int] | None = None,
 ) -> Reconciler[str, int]:
-    return Reconciler(sync, wanted, action="sync", release="release", backoff=backoff, refresh=refresh, check=check)
+    return Reconciler(
+        sync, wanted, action="sync", release="release", backoff=backoff, refresh=refresh, interval=interval, check=check
+    )
 
 
 async def _serving(reconciler: Reconciler[str, int], session: Session, sync: _Sync, calls: int) -> None:
@@ -511,6 +514,46 @@ async def test_with_refresh_every_wanted_key_is_synced_again_after_each_interval
     await _serving(reconciler, FakeSession("s1", {}), sync, 3)
 
     assert sync.calls[:3] == [("s1", "a", 1)] * 3
+
+
+async def test_with_an_interval_a_wanted_key_is_refreshed_after_each_of_it_and_not_after_each_resync() -> None:
+    sync = _Sync()
+    reconciler = _reconciler(sync, {"a": 1}, refresh=True, interval=1.0)
+    started = anyio.current_time()
+    times: list[float] = []
+
+    async with _served(reconciler):
+        for count in (1, 2, 3):
+            await sync.ran(count)
+            times.append(anyio.current_time() - started)
+
+    assert times == [0.0, 1.0, 2.0]
+
+
+@pytest.mark.parametrize("failure", [UnansweredError("cut"), _REFUSED], ids=["unanswered", "refused"])
+async def test_the_doubt_that_a_failure_leaves_puts_off_no_refresh_of_a_shorter_interval(failure: Exception) -> None:
+    sync = _Sync({"a": [failure]})
+    reconciler = _reconciler(sync, {"a": 1}, refresh=True, interval=1.0)
+    started = anyio.current_time()
+    times: list[float] = []
+
+    async with _served(reconciler):
+        for count in (1, 2, 3, 4):
+            await sync.ran(count)
+            times.append(round(anyio.current_time() - started, 2))
+
+    # The failed sync is retried after the backoff; the refreshes follow the retry that succeeded.
+    assert times == [0.0, 0.01, 1.01, 2.01]
+
+
+async def test_without_refresh_an_interval_syncs_nothing_again() -> None:
+    sync = _Sync()
+    reconciler = _reconciler(sync, {"a": 1}, interval=1.0)
+
+    async with _served(reconciler):
+        await anyio.sleep(3.5)
+
+    assert sync.calls == [("s1", "a", 1)]
 
 
 async def test_settled_returns_once_the_server_answered_the_sync_of_the_last_mark() -> None:

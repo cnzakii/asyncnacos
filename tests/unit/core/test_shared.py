@@ -96,6 +96,17 @@ async def test_joins_of_a_key_share_one_entry_which_the_session_holds_until_the_
     assert after == ({}, ["open k", "sync k ['k']", "sync k None"])
 
 
+async def test_with_an_interval_an_entry_is_synced_again_after_each_of_it() -> None:
+    lifecycle = _Lifecycle()
+    shared = SharedEntries(lifecycle, action="sync", release="release", backoff=FAST, timeout=1.0, interval=1.0)
+
+    async with _served(shared), shared.join("k"):
+        await anyio.sleep(2.5)
+        during = lifecycle.calls[:]
+
+    assert during == ["open k", "sync k ['k']", "sync k ['k']", "sync k ['k']"]
+
+
 async def test_the_entry_is_in_the_mapping_before_its_open_returns() -> None:
     lifecycle = _Lifecycle()
     lifecycle.opening = anyio.Event()

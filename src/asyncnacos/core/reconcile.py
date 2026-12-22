@@ -110,7 +110,7 @@ class Reconciler(Generic[K, V]):
     While a session is served, a key is synced:
 
     - at the start of the session, because a new connection holds nothing, and at once when it is marked;
-    - with `refresh`, `RESYNC` seconds after each sync, for as long as it is wanted;
+    - with `refresh`, `interval` seconds after each sync, for as long as it is wanted;
     - after a failure, as the outcome of the request says, which is the one failure policy of the client:
 
       - UnavailableError, raised as itself or as UnansweredError, says that no server answered, which is no fault
@@ -137,6 +137,7 @@ class Reconciler(Generic[K, V]):
         release: str,
         backoff: Backoff,
         refresh: bool,
+        interval: float | None = None,
         check: Check[K, V] | None = None,
     ) -> None:
         """Prepare to serve; nothing runs until `serve` is called.
@@ -148,9 +149,11 @@ class Reconciler(Generic[K, V]):
             action: What the sync of a wanted key does, for the log, completing "Could not ...".
             release: What the sync of a key that is no longer wanted does, for the log, likewise.
             backoff: The delays between the retries of a failed key.
-            refresh: Whether a wanted key is synced again every `RESYNC` seconds, which finds what the server
+            refresh: Whether a wanted key is synced again every `interval` seconds, which finds what the server
                 changed without a push. False is for a sync that the server announces to other clients each
                 time, such as a registration, which it pushes to every subscriber of the service.
+            interval: Seconds between two syncs of a wanted key with `refresh`; None is `RESYNC`. A shorter one is
+                for what the server never pushes, which the syncs alone read. The failure policy keeps `RESYNC`.
             check: Runs first for the wanted keys that are due together, which it narrows down to those it
                 returns; None syncs every key that is due. A check that the server refuses is run again on each
                 half of its keys, down to the key that the server refuses, which alone fails.
@@ -161,6 +164,7 @@ class Reconciler(Generic[K, V]):
         self._release = release
         self._backoff = backoff
         self._refresh = refresh
+        self._interval = interval
         self._check = check
         # Every key that is wanted, awaits a sync or may still be held by the session.
         self._keys: dict[K, _Key[V]] = {}
@@ -375,12 +379,14 @@ class Reconciler(Generic[K, V]):
         if state.due <= now:
             return
 
+        refresh = now + (RESYNC if self._interval is None else self._interval) if self._refresh else math.inf
         if now < state.doubt:
-            state.due = state.doubt
+            # A refresh that comes sooner than the doubt ends is not put off by it.
+            state.due = state.doubt if released else min(state.doubt, refresh)
         elif released and key not in self._wanted:
             self._forget(key)
-        elif self._refresh:
-            state.due = now + RESYNC
+        else:
+            state.due = refresh
 
     def _refused(self, key: K, error: Exception, action: str) -> None:
         """Plan the retry of `key` after the server refused it, or give it up once it was retried for long enough."""
