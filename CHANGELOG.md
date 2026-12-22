@@ -10,6 +10,8 @@ User-visible changes to asyncnacos are recorded here.
   `asyncnacos.sync`, for the MCP registry of Nacos 3: publish the definition of
   an MCP server, keep the address of a process registered, and read or follow
   an MCP server and its addresses.
+- `PromptClient` in `asyncnacos.ai`, with `SyncPromptClient`, to read and follow
+  the prompts of the Prompt registry of Nacos 3.2 or later.
 
 ## [0.1.1] - 2026-12-12
 

@@ -35,6 +35,8 @@ with an async API and a blocking one.
 - **MCP registry**: publish the definition of an MCP server and keep the
   address of each process that serves it registered; find where an MCP server
   runs, and follow it as its addresses change.
+- **Prompt registry**: read a prompt by its latest version, a version or a
+  label, and follow it as it changes.
 - **Failover**: after a reconnection the client restores its registrations,
   subscriptions and watches. Snapshots answer reads when no server does, and
   failover files override what the server says.
@@ -82,9 +84,9 @@ asyncio.run(main())
 
 Each service has its client: `ConfigClient` in `asyncnacos.config`,
 `NamingClient` in `asyncnacos.naming`, `LockClient` in `asyncnacos.lock` and
-`McpRegistryClient` in `asyncnacos.ai`. A client connects when its `async with`
-block starts and disconnects when the block ends. The examples below run inside
-such a block.
+`McpRegistryClient` and `PromptClient` in `asyncnacos.ai`. A client connects
+when its `async with` block starts and disconnects when the block ends. The
+examples below run inside such a block.
 
 ## Compatibility
 
@@ -95,7 +97,8 @@ such a block.
 | Fuzzy watch                                    |       —         |       ✅        |    ✅     |
 | Distributed locks                              |       —         |       —¹        |    ✅     |
 | MCP registry: publish, register, read, follow  |       —         |       ✅²       |    ✅²    |
-| Other AI registries (A2A, prompts, skills)     |       —         |       —         |    —      |
+| Prompt registry: read, follow                  |       —         |    3.2 only     |    ✅     |
+| Other AI registries (A2A, skills)              |       —         |       —         |    —      |
 
 CI tests the newest release of Nacos 2.3, 2.5 and each 3.x line.
 
@@ -110,8 +113,9 @@ All clients take the same arguments to reach the servers, which
 `asyncnacos.ConnectionArgs` describes. `ConfigClient` and `NamingClient` also
 take `namespace` and `storage` (see `asyncnacos.ClientArgs`). `LockClient`
 takes neither, since the server names locks by their key alone, across
-namespaces, and `McpRegistryClient` takes `namespace` alone. Creating a client
-only checks the arguments; nothing connects until the client is entered.
+namespaces, and `McpRegistryClient` and `PromptClient` take `namespace` alone.
+Creating a client only checks the arguments; nothing connects until the client
+is entered.
 
 ```python
 import os
@@ -440,6 +444,56 @@ The releases of Nacos differ:
   exist`. The version is there all the same, and publishing it again raises
   `ConflictError`.
 
+## Prompt registry
+
+The Prompt registry needs Nacos 3.2. Nacos keeps versions of each prompt, a
+template and its variables, and labels that name a version each. `PromptClient`
+only reads them. It hands you the template as it is, so fill it in as you see
+fit, here with the `{{name}}` placeholders of Nacos:
+
+```python
+import asyncio
+import re
+
+from asyncnacos.ai import Prompt, PromptClient
+
+
+def fill(prompt: Prompt, **values: str) -> str:
+    """Put each value, or the default of its variable, in place of `{{name}}`."""
+    defaults = {each.name: each.default for each in prompt.variables if each.default is not None}
+    values = defaults | values
+    return re.sub(r"\{\{(\w+)\}\}", lambda match: values[match[1]], prompt.template)
+
+
+async def main() -> None:
+    async with PromptClient(servers=["127.0.0.1:8848"]) as prompts:
+        prompt = await prompts.get("translator", label="prod")  # or version="1.0.0", or neither for the latest
+        if prompt is not None:
+            print(fill(prompt, text="Hello"))
+
+        # The current value first, then each change; None while there is none to read.
+        async with prompts.subscribe("translator", label="prod") as updates:
+            async for prompt in updates:
+                print(prompt.version if prompt else "no such prompt")
+
+
+asyncio.run(main())
+```
+
+`get` returns None for a key or a version that does not exist, and for a
+version that is offline. The client reads a followed prompt every 10 seconds.
+The server decides what is returned:
+
+- A label that the prompt does not have gives the latest version, with no
+  error, so check the spelling of labels.
+- A prompt is private to its owner by default, so with authentication on, an
+  account that may only read can get None for a prompt that exists; see
+  [alibaba/nacos#16097](https://github.com/alibaba/nacos/issues/16097).
+- Once the latest version is taken offline, Nacos 3.3 makes another the latest,
+  while Nacos 3.2 returns None for the latest until a new one is published.
+
+A server before 3.2 refuses each read with a `ServerError` of code 302.
+
 ## Local snapshots and failover
 
 ```python
@@ -481,8 +535,8 @@ adds no handlers of its own.
 ## Blocking API
 
 `asyncnacos.sync` has the same clients for code without an event loop,
-`SyncMcpRegistryClient` among them. They take the same arguments, use `with`
-instead of `async with`, and return plain iterators.
+`SyncMcpRegistryClient` and `SyncPromptClient` among them. They take the same
+arguments, use `with` instead of `async with`, and return plain iterators.
 
 ```python
 from asyncnacos.sync import SyncConfigClient, SyncLockClient, SyncNamingClient

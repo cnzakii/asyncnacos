@@ -28,7 +28,7 @@ _CONTEXT_PATH = r"\A(/[^/?#\s]+)*\Z"
 
 class ConnectionArgs(TypedDict):
     """The keyword arguments that every client takes: how to reach the servers. `LockClient` takes these alone,
-    and `McpRegistryClient` these and a namespace.
+    and `McpRegistryClient` and `PromptClient` these and a namespace.
 
     Constructing a client only validates them; nothing connects until the client is entered.
 

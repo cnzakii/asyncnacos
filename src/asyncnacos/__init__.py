@@ -2,9 +2,10 @@
 
 Each service has a client in its own package: `asyncnacos.config.ConfigClient` for configurations,
 `asyncnacos.naming.NamingClient` for service discovery, `asyncnacos.lock.LockClient` for distributed locks and
-`asyncnacos.ai.McpRegistryClient` for the MCP registry. `asyncnacos.sync` holds their blocking counterparts. This
-package exports what the clients share: their arguments (`ConnectionArgs`, and `ClientArgs` for the first two),
-server sources, authentication, the HTTP transport, local storage, TLS, the backoff policy and the exceptions.
+`asyncnacos.ai.McpRegistryClient` and `asyncnacos.ai.PromptClient` for the MCP and Prompt registries.
+`asyncnacos.sync` holds their blocking counterparts. This package exports what the clients share: their arguments
+(`ConnectionArgs`, and `ClientArgs` for the first two), server sources, authentication, the HTTP transport, local
+storage, TLS, the backoff policy and the exceptions.
 """
 
 from .auth import AccessKeyAuth, AuthProvider, PasswordAuth

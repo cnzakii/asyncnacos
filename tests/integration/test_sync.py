@@ -3,12 +3,12 @@ import uuid
 from typing import Any
 
 import pytest
-from support.nacos_server import NacosServer, read_too_early
+from support.nacos_server import NacosServer, PromptAdmin, read_too_early
 
 from asyncnacos.auth import PasswordAuth
 from asyncnacos.exceptions import ServerError, UnsupportedError
 from asyncnacos.naming import Instance
-from asyncnacos.sync import SyncConfigClient, SyncLockClient, SyncMcpRegistryClient, SyncNamingClient
+from asyncnacos.sync import SyncConfigClient, SyncLockClient, SyncMcpRegistryClient, SyncNamingClient, SyncPromptClient
 
 pytestmark = pytest.mark.nacos
 
@@ -93,6 +93,24 @@ def test_mcp_publishes_registers_and_reads_on_nacos_3_and_fails_before(
 
     assert info is not None
     assert (info, [each.url for each in info.endpoints], info.tools) == (read, ["http://10.1.0.1:8001/mcp"], (tool,))
+
+
+def test_prompts_are_read_on_nacos_3_2_and_refused_before(
+    nacos_server: NacosServer, credentials: PasswordAuth | None, name: str
+) -> None:
+    with SyncPromptClient(servers=[str(nacos_server.address)], auth=credentials, timeout=10) as prompts:
+        if nacos_server.release < (3, 2):
+            with pytest.raises(ServerError) as refused:
+                prompts.get(name)
+            assert refused.value.code == 302
+            return
+        PromptAdmin(nacos_server).publish(name, "1.0.0", "Hi")
+        read = prompts.get(name)
+        with prompts.subscribe(name, version="1.0.0") as updates:
+            followed = next(updates)
+
+    assert read is not None
+    assert (read.version, read.template, followed) == ("1.0.0", "Hi", read)
 
 
 def test_lock_excludes_other_owners_on_nacos_3_3_and_fails_before(
