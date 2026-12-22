@@ -13,7 +13,7 @@ from asyncnacos.transport.rpc import Rpc, Session
 from asyncnacos.utils.backoff import Backoff
 
 from .models import ServerKey
-from .subscriptions import NOT_FOUND, UNSUPPORTED, resource
+from .query import NOT_FOUND, UNSUPPORTED, resource
 
 __all__ = ["Registrations"]
 

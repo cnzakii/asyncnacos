@@ -3,12 +3,14 @@
 import ipaddress
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
+from functools import partial
 from types import TracebackType
 from typing import Annotated, Any, Literal, Self
 
 import msgspec
 
 from asyncnacos.core.args import ConnectionArgs, Settings, Unpack
+from asyncnacos.core.polled import Polled
 from asyncnacos.core.remote import is_healthy, open_remote
 from asyncnacos.core.sessions import each_session
 from asyncnacos.exceptions import ConflictError, ServerError, UnsupportedError
@@ -20,8 +22,8 @@ from asyncnacos.utils.background import background
 from asyncnacos.utils.single import SingleEntry
 
 from .models import McpServerInfo, ServerKey, ServerName, Version
+from .query import TRANSPORTS, UNSUPPORTED, query, query_on, resource
 from .registrations import Registrations
-from .subscriptions import TRANSPORTS, UNSUPPORTED, Subscriptions, query, resource
 
 __all__ = ["McpRegistryClient"]
 
@@ -49,7 +51,7 @@ class _Open(msgspec.Struct, frozen=True):
     rpc: Rpc
     namespace: str
     registrations: Registrations
-    subscriptions: Subscriptions
+    subscriptions: Polled[ServerKey, McpServerInfo]
 
 
 class McpRegistryClient:
@@ -105,7 +107,12 @@ class McpRegistryClient:
             stack.callback(setattr, self, "_open", None)
             rpc = await stack.enter_async_context(open_remote("ai", settings, handle=_handle))
             registrations = Registrations(rpc, namespace=namespace, backoff=settings.backoff, timeout=settings.timeout)
-            subscriptions = Subscriptions(rpc, namespace=namespace, backoff=settings.backoff, timeout=settings.timeout)
+            subscriptions = Polled(
+                partial(query_on, rpc, namespace),
+                action="read the followed MCP servers",
+                backoff=settings.backoff,
+                timeout=settings.timeout,
+            )
             self._open = _Open(rpc, namespace, registrations, subscriptions)
             stack.callback(subscriptions.close)
             await stack.enter_async_context(background(each_session, rpc, registrations.serve))

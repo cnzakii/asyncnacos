@@ -9,18 +9,19 @@ here hold the details.
 
 `asyncnacos` is a standalone async client for Nacos 2.x and 3.x servers:
 configuration (`config`), service discovery (`naming`), distributed locks
-(`lock`) and the MCP registry (`ai.mcp`), with a blocking API in `sync`. It
-knows nothing of any framework that uses it.
+(`lock`), the MCP registry (`ai.mcp`) and reading the Prompt registry
+(`ai.prompt`), with a blocking API in `sync`. It knows nothing of any framework
+that uses it.
 
 - Service calls go over the Nacos gRPC protocol. HTTP is used only for login
   and the address server, never as a second transport for the same calls.
 - Out of scope: the Nacos 1.x HTTP protocol, the rest of the AI module (A2A,
-  prompts, skills), connecting to an MCP server and calling its tools, which
-  is the work of an MCP library, the 3.x maintainer and admin API, metrics,
-  and writing log files.
+  skills, publishing prompts and filling in their templates), connecting to an
+  MCP server and calling its tools, which is the work of an MCP library, the
+  3.x maintainer and admin API, metrics, and writing log files.
 - Supported servers: Nacos 2.3.2 and later 2.x releases, and 3.0.3 and later;
-  the MCP registry needs 3.0 and distributed locks need 3.3. CI tests the
-  releases listed in `.github/workflows/ci.yml`.
+  the MCP registry needs 3.0, the Prompt registry 3.2 and distributed locks
+  3.3. CI tests the releases listed in `.github/workflows/ci.yml`.
 
 ## Code map
 
@@ -44,9 +45,11 @@ those above it in this list; the services never import each other.
 - `core`: what the services share: their arguments (`args.py`), the way to
   the servers (`remote.py`), the work that follows each session
   (`sessions.py`), the `Reconciler` (`reconcile.py`) with `SharedEntries`
-  (`shared.py`) on top, reads that fall back on failover and snapshot data
-  (`local.py`, `failover.py`), and fuzzy watches (`fuzzy.py`).
-- `config`, `naming`, `lock`, `ai/mcp`: one client each, with its models.
+  (`shared.py`) and `Polled` (`polled.py`) on top, reads that fall back on
+  failover and snapshot data (`local.py`, `failover.py`), and fuzzy watches
+  (`fuzzy.py`).
+- `config`, `naming`, `lock`, `ai/mcp`, `ai/prompt`: one client each, with its
+  models.
 - `sync`: blocking clients that run the async ones on an event loop in a
   thread of their own (`portal.py`).
 
@@ -83,9 +86,9 @@ those above it in this list; the services never import each other.
   the `Reconciler` of `core/reconcile.py` alone sends the requests, one per key
   at a time, on the session it serves. An owner that needs the outcome of its
   change awaits `settled`. `SharedEntries` adds reference counting on top.
-  What the server pushes nothing of, as an MCP server, is followed the same
-  way: its key is wanted, and its sync is a read that is made again at an
-  interval.
+  What the server pushes nothing of, as an MCP server or a prompt, is followed
+  the same way with `Polled`: its key is wanted, and its sync is a read that is
+  made again at an interval.
 - The `Reconciler` holds the one failure policy:
 
   | Outcome of a sync    | What follows                                      |
