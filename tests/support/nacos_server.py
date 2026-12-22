@@ -1,10 +1,22 @@
-"""NacosServer, the real server that the integration tests run against."""
+"""NacosServer, the real server that the integration tests run against, and what its releases get wrong."""
 
 import msgspec
 
+from asyncnacos.exceptions import ServerError
 from asyncnacos.transport.address import Address
 
-__all__ = ["NacosServer"]
+__all__ = ["NacosServer", "read_too_early"]
+
+_TOO_EARLY = ("MCP serving Manifest does not match lifecycle desired state", "MCP Server content does not exist")
+
+
+def read_too_early(error: ServerError) -> bool:
+    """Return whether `error` is the failure of a 3.3.1 server that read an MCP server before its cache had it.
+
+    The server now and then answers so a publish that it carried out, and a read that follows one at once; see
+    alibaba/nacos@3.3.1:ai/src/main/java/com/alibaba/nacos/ai/service/mcp/McpLifecycleOperationService.java:1272
+    """
+    return error.code == 500 and error.message.startswith(_TOO_EARLY)
 
 
 class NacosServer(msgspec.Struct, frozen=True, kw_only=True):

@@ -27,7 +27,8 @@ _CONTEXT_PATH = r"\A(/[^/?#\s]+)*\Z"
 
 
 class ConnectionArgs(TypedDict):
-    """The keyword arguments that every client takes: how to reach the servers. `LockClient` takes these alone.
+    """The keyword arguments that every client takes: how to reach the servers. `LockClient` takes these alone,
+    and `McpRegistryClient` these and a namespace.
 
     Constructing a client only validates them; nothing connects until the client is entered.
 
@@ -107,13 +108,18 @@ class Settings(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
         return msgspec.convert(arguments, cls)
 
     @classmethod
-    def from_connection_args(cls, **kwargs: Unpack[ConnectionArgs]) -> Self:
-        """Validate the arguments of the constructor of a client that takes `ConnectionArgs` alone.
+    def from_connection_args(cls, namespace: str = "", /, **kwargs: Unpack[ConnectionArgs]) -> Self:
+        """Validate the arguments of the constructor of a client that takes `ConnectionArgs` alone, or with a
+        namespace of its own.
+
+        Args:
+            namespace: The namespace of a client that takes one beside `ConnectionArgs`.
+            **kwargs: The arguments of the constructor.
 
         Raises:
-            ValueError: As `from_args` raises; `namespace` and `storage` are unknown arguments here.
+            ValueError: As `from_args` raises; `namespace` and `storage` are unknown arguments among `kwargs`.
         """
         unknown = sorted(kwargs.keys() - ConnectionArgs.__required_keys__ - ConnectionArgs.__optional_keys__)
         if unknown:
             raise ValueError(f"Object contains unknown field `{unknown[0]}`")
-        return cls.from_args(**kwargs)
+        return cls.from_args(namespace=namespace, **kwargs)

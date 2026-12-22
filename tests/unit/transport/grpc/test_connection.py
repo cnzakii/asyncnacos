@@ -59,7 +59,7 @@ async def test_the_handshake_checks_the_server_then_sends_the_setup_on_the_strea
         client_version=f"Nacos-Python-Client:v{__version__}",
         tenant="ns",
         labels={"module": "config"},
-        ability_table={"fuzzyWatch": True, "lock": True},
+        ability_table={"fuzzyWatch": True, "lock": True, "mcp": True},
     )
     assert nacos.received[2].headers == {"k": "v"}
     assert response == HealthCheckResponse()

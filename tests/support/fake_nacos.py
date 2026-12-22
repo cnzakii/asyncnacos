@@ -33,7 +33,7 @@ PORT_OFFSET = 1000
 """The gRPC port offset that clients of a FakeNacos use."""
 
 SERVER_ABILITIES: Mapping[str, bool] = MappingProxyType(
-    {"supportPersistentInstanceByGrpc": True, "fuzzyWatch": True, "lock": True}
+    {"supportPersistentInstanceByGrpc": True, "fuzzyWatch": True, "lock": True, "mcp": True}
 )
 """The abilities a 3.x server announces."""
 

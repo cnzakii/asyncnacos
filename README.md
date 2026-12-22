@@ -32,6 +32,9 @@ with an async API and a blocking one.
   changes, or watch which services match a pattern.
 - **Distributed locks**: wait for a lock or take it only if it is free, for a
   block or until you release it; the client renews the lock while you hold it.
+- **MCP registry**: publish the definition of an MCP server and keep the
+  address of each process that serves it registered; find where an MCP server
+  runs, and follow it as its addresses change.
 - **Failover**: after a reconnection the client restores its registrations,
   subscriptions and watches. Snapshots answer reads when no server does, and
   failover files override what the server says.
@@ -78,9 +81,10 @@ asyncio.run(main())
 ```
 
 Each service has its client: `ConfigClient` in `asyncnacos.config`,
-`NamingClient` in `asyncnacos.naming` and `LockClient` in `asyncnacos.lock`.
-A client connects when its `async with` block starts and disconnects when the
-block ends. The examples below run inside such a block.
+`NamingClient` in `asyncnacos.naming`, `LockClient` in `asyncnacos.lock` and
+`McpRegistryClient` in `asyncnacos.ai`. A client connects when its `async with`
+block starts and disconnects when the block ends. The examples below run inside
+such a block.
 
 ## Compatibility
 
@@ -90,13 +94,15 @@ block ends. The examples below run inside such a block.
 | Service discovery: register, subscribe, select |       ✅        |       ✅        |    ✅     |
 | Fuzzy watch                                    |       —         |       ✅        |    ✅     |
 | Distributed locks                              |       —         |       —¹        |    ✅     |
-| AI registry (MCP, A2A)                         |       —²        |       —²        |    —²     |
+| MCP registry: publish, register, read, follow  |       —         |       ✅²       |    ✅²    |
+| Other AI registries (A2A, prompts, skills)     |       —         |       —         |    —      |
 
 CI tests the newest release of Nacos 2.3, 2.5 and each 3.x line.
 
 ¹ Nacos 3.0 – 3.2 lack the lock type of 3.3 and refuse it with `ServerError`;
 Nacos 2 has no locks and raises `UnsupportedError`.
-² Not supported: the AI APIs of Nacos still change from release to release.
+² The releases differ in what they keep and return; see
+[MCP registry](#mcp-registry).
 
 ## Connecting
 
@@ -104,8 +110,8 @@ All clients take the same arguments to reach the servers, which
 `asyncnacos.ConnectionArgs` describes. `ConfigClient` and `NamingClient` also
 take `namespace` and `storage` (see `asyncnacos.ClientArgs`). `LockClient`
 takes neither, since the server names locks by their key alone, across
-namespaces. Creating a client only checks the arguments; nothing connects until
-the client is entered.
+namespaces, and `McpRegistryClient` takes `namespace` alone. Creating a client
+only checks the arguments; nothing connects until the client is entered.
 
 ```python
 import os
@@ -324,6 +330,116 @@ Nothing is cancelled when such a lease is lost: `lease.held` turns false, so
 check it before each step that needs the lock. The blocking API cannot cancel
 a body either, so check `lease.held` in its `with locks.lock(...)` blocks too.
 
+## MCP registry
+
+The MCP registry needs Nacos 3. For each name and version of an MCP server,
+Nacos keeps a definition, which is its description, its transport and its
+tools, and the addresses of the processes that serve it. asyncnacos speaks to
+Nacos alone: serving MCP, connecting to an MCP server and calling its tools is
+the work of an MCP library. The examples use
+[FastMCP](https://gofastmcp.com).
+
+### Publish and register
+
+```python
+import asyncio
+
+import uvicorn
+from fastmcp import FastMCP
+
+from asyncnacos.ai import McpRegistryClient
+
+mcp = FastMCP("calculator")
+
+
+@mcp.tool
+def add(a: int, b: int) -> int:
+    """Add two numbers."""
+    return a + b
+
+
+async def publish() -> None:
+    """Run once for each version, as a step of its deployment."""
+    # The tools as the MCP protocol spells them, which is what Nacos takes.
+    tools = [
+        tool.to_mcp_tool().model_dump(by_alias=True, exclude_none=True, mode="json") for tool in await mcp.list_tools()
+    ]
+    async with McpRegistryClient(servers=["127.0.0.1:8848"]) as registry:
+        await registry.publish("calculator", version="1.0.0", description="Adds numbers", tools=tools)
+
+
+async def serve() -> None:
+    """Run in each process that serves the version."""
+    server = uvicorn.Server(uvicorn.Config(mcp.http_app(path="/mcp"), host="0.0.0.0", port=8000))
+    async with McpRegistryClient(servers=["127.0.0.1:8848"]) as registry:
+        serving = asyncio.create_task(server.serve())
+        while not server.started and not serving.done():
+            await asyncio.sleep(0.05)
+        # Callers connect as soon as they read the address: it is there only while the server accepts connections.
+        async with registry.register("calculator", "10.0.0.5", 8000, version="1.0.0"):
+            while not server.should_exit and not serving.done():
+                await asyncio.sleep(0.1)
+        await serving  # The rest of the shutdown.
+```
+
+`publish` creates a version, and raises `ConflictError` for one that exists, so
+a changed definition is a new version. Publish a version from one place, not
+from each replica as it starts: Nacos checks for the version before it writes
+it, without a lock, so of several publishes at once more than one may succeed,
+and they overwrite or duplicate the definition.
+
+`register` needs the version to be published. It keeps the address of the
+process with that version while the block runs. The client registers it again
+after a reconnection, and the server drops it when the block ends or the client
+disconnects. The address is an IP, not a host name, and a client holds one
+address of each version.
+
+### Find an MCP server
+
+```python
+import random
+
+from fastmcp import Client
+
+server = await registry.get("calculator")
+if server is None or not server.enabled or not server.endpoints:
+    raise LookupError("no calculator is running")
+# `tools` holds the tools that are switched off in Nacos too.
+print(server.version, [tool["name"] for tool in server.tools if tool["name"] not in server.disabled_tools])
+
+async with Client(random.choice(server.endpoints).url) as client:
+    result = await client.call_tool("add", {"a": 1, "b": 2})
+```
+
+`get` returns None for a name or a version that does not exist, and the latest
+version unless you name one. An MCP server that is switched off in Nacos is
+returned with `enabled` false. The server pushes nothing of an MCP server, so
+`subscribe` reads it every 10 seconds, and yields the current value first,
+then each one that differs:
+
+```python
+async with registry.subscribe("calculator") as updates:
+    async for server in updates:
+        urls = [endpoint.url for endpoint in server.endpoints] if server else []
+```
+
+After Nacos restarts, `endpoints` may be empty until the processes have
+registered again and the next read finds them.
+
+The releases of Nacos differ:
+
+- The first version of a name is its latest. After that, Nacos 3.3 returns as
+  the latest the version last published with `latest=True`, and Nacos 3.0 to
+  3.2 the version published last, whatever `latest` says.
+- Nacos 3.0 and 3.1 keep the `name`, `description` and `inputSchema` of a tool;
+  3.2 and 3.3 keep `outputSchema`, `annotations` and `_meta` too. None keeps
+  `title`.
+- Nacos 3.3.1, once it has run for some minutes, answers about one `publish` in
+  seven that it carried out with a `ServerError` that says `MCP serving Manifest
+  does not match lifecycle desired state` or `MCP Server content does not
+  exist`. The version is there all the same, and publishing it again raises
+  `ConflictError`.
+
 ## Local snapshots and failover
 
 ```python
@@ -353,7 +469,8 @@ client outside its block raises `RuntimeError`. Everything else derives from
 |                    | handled it; an `UnavailableError`.                              |
 | `AuthError`        | Login failed, or the server refused the credentials or access.  |
 | `ServerError`      | The server answered a request with another failure.             |
-| `ConflictError`    | A compare-and-swap publish found other content.                 |
+| `ConflictError`    | A compare-and-swap publish found other content, or the version  |
+|                    | of an MCP server to publish exists already.                     |
 | `LockLostError`    | A lock was lost before its release; a `ConflictError`.          |
 | `UnsupportedError` | The server lacks a feature, such as fuzzy watch on Nacos 2.     |
 | `ProtocolError`    | The server sent a message the client cannot decode.             |
@@ -363,9 +480,9 @@ adds no handlers of its own.
 
 ## Blocking API
 
-`asyncnacos.sync` has the same clients for code without an event loop. They
-take the same arguments, use `with` instead of `async with`, and return plain
-iterators.
+`asyncnacos.sync` has the same clients for code without an event loop,
+`SyncMcpRegistryClient` among them. They take the same arguments, use `with`
+instead of `async with`, and return plain iterators.
 
 ```python
 from asyncnacos.sync import SyncConfigClient, SyncLockClient, SyncNamingClient
