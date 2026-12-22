@@ -45,8 +45,9 @@ those above it in this list; the services never import each other.
 - `core`: what the services share: their arguments (`args.py`), the way to
   the servers (`remote.py`), the work that follows each session
   (`sessions.py`), the `Reconciler` (`reconcile.py`) with `SharedEntries`
-  (`shared.py`) on top, reads that fall back on failover and snapshot data
-  (`local.py`, `failover.py`), and fuzzy watches (`fuzzy.py`).
+  (`shared.py`) and `Polled` (`polled.py`) on top, reads that fall back on
+  failover and snapshot data (`local.py`, `failover.py`), and fuzzy watches
+  (`fuzzy.py`).
 - `config`, `naming`, `lock`, `ai/mcp`, `ai/prompt`: one client each, with its
   models.
 - `sync`: blocking clients that run the async ones on an event loop in a
@@ -86,8 +87,8 @@ those above it in this list; the services never import each other.
   at a time, on the session it serves. An owner that needs the outcome of its
   change awaits `settled`. `SharedEntries` adds reference counting on top.
   What the server pushes nothing of, as an MCP server or a prompt, is followed
-  the same way: its key is wanted, and its sync is a read that is made again at
-  an interval.
+  the same way with `Polled`: its key is wanted, and its sync is a read that is
+  made again at an interval.
 - The `Reconciler` holds the one failure policy:
 
   | Outcome of a sync    | What follows                                      |

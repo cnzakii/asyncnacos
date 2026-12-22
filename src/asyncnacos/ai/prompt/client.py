@@ -2,12 +2,14 @@
 
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
+from functools import partial
 from types import TracebackType
 from typing import Any, Self
 
 import msgspec
 
 from asyncnacos.core.args import ConnectionArgs, Settings, Unpack
+from asyncnacos.core.polled import Polled
 from asyncnacos.core.remote import is_healthy, open_remote
 from asyncnacos.core.sessions import each_session
 from asyncnacos.protocol import PUBLIC_NAMESPACE, Request, Response
@@ -16,7 +18,7 @@ from asyncnacos.utils.background import background
 from asyncnacos.utils.single import SingleEntry
 
 from .models import Prompt, PromptQuery
-from .subscriptions import Subscriptions, query
+from .query import query
 
 __all__ = ["PromptClient"]
 
@@ -24,7 +26,7 @@ __all__ = ["PromptClient"]
 class _Open(msgspec.Struct, frozen=True):
     rpc: Rpc
     namespace: str
-    subscriptions: Subscriptions
+    subscriptions: Polled[PromptQuery, Prompt]
 
 
 class PromptClient:
@@ -83,7 +85,12 @@ class PromptClient:
             stack.enter_context(self._entry)
             stack.callback(setattr, self, "_open", None)
             rpc = await stack.enter_async_context(open_remote("ai", settings, handle=_handle))
-            subscriptions = Subscriptions(rpc, namespace=namespace, backoff=settings.backoff, timeout=settings.timeout)
+            subscriptions = Polled(
+                partial(query, rpc, namespace),
+                action="read the followed prompts",
+                backoff=settings.backoff,
+                timeout=settings.timeout,
+            )
             self._open = _Open(rpc, namespace, subscriptions)
             stack.callback(subscriptions.close)
             await stack.enter_async_context(background(each_session, rpc, subscriptions.serve))

@@ -1,5 +1,6 @@
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from functools import partial
 
 import anyio
 import pytest
@@ -10,7 +11,8 @@ from support.tasks import wait_all_tasks_blocked
 
 from asyncnacos.ai import McpEndpoint, McpServerInfo
 from asyncnacos.ai.mcp.models import ServerKey
-from asyncnacos.ai.mcp.subscriptions import Subscriptions, query, server_info
+from asyncnacos.ai.mcp.query import query, query_on, server_info
+from asyncnacos.core.polled import Polled
 from asyncnacos.core.sessions import each_session
 from asyncnacos.exceptions import AuthError, NacosError, ServerError, UnavailableError, UnsupportedError
 from asyncnacos.protocol import Resource
@@ -24,10 +26,10 @@ _TOOL = {"name": "add", "inputSchema": {"type": "object"}}
 
 
 @asynccontextmanager
-async def _subscriptions(fake: FakeRpc) -> AsyncGenerator[Subscriptions]:
+async def _subscriptions(fake: FakeRpc) -> AsyncGenerator[Polled[ServerKey, McpServerInfo]]:
     with anyio.fail_after(600):
         async with fake.open(unanswered) as rpc, anyio.create_task_group() as task_group:
-            subscriptions = Subscriptions(rpc, namespace="public", backoff=FAST, timeout=1.0)
+            subscriptions = Polled(partial(query_on, rpc, "public"), action="read", backoff=FAST, timeout=1.0)
             task_group.start_soon(each_session, rpc, subscriptions.serve)
             await wait_all_tasks_blocked()
             yield subscriptions
@@ -173,6 +175,19 @@ async def test_query_raises_what_the_server_refuses_it_with(error: NacosError) -
             await query(rpc, "public", _LATEST)
 
     assert caught.value is error
+
+
+async def test_query_on_a_session_reads_on_that_one_alone() -> None:
+    fake, _ = _served()
+    ended = fake.session
+    assert ended is not None
+    fake.connect(abilities=ABILITIES)
+
+    async with fake.open(unanswered) as rpc:
+        with pytest.raises(UnavailableError, match="session-1 ended"):
+            await query_on(rpc, "public", _V1, ended)
+
+    assert fake.sent == []
 
 
 async def test_a_subscription_yields_the_current_value_then_each_value_that_differs_read_every_ten_seconds() -> None:
