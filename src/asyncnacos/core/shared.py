@@ -61,7 +61,7 @@ class SharedEntries(Mapping[K, V]):
     """Reference-counted entries, each held on the server for as long as a user holds it, on every session.
 
     The mapping is what the client wants the server to hold, and a Reconciler alone makes each session hold it,
-    through `EntryLifecycle.sync`: it replays every entry on each new session, syncs it again every `RESYNC`
+    through `EntryLifecycle.sync`: it replays every entry on each new session, syncs it again every `interval`
     seconds and retries what fails; see Reconciler. The first `join` of a key creates its entry, which the
     mapping shows at once, then opens it; later joins wait for that opening and share its outcome, so a failed
     opening fails all of them and the next join starts afresh. When its last user leaves, the entry leaves the
@@ -79,6 +79,7 @@ class SharedEntries(Mapping[K, V]):
         release: str,
         backoff: Backoff,
         timeout: float,
+        interval: float | None = None,
         check: Check[K, V] | None = None,
     ) -> None:
         """Create an empty set of entries.
@@ -90,6 +91,7 @@ class SharedEntries(Mapping[K, V]):
             backoff: The delays between failed syncs.
             timeout: Seconds that an opening waits for the server to hold the entry, and the last normal leave
                 for it to release the entry.
+            interval: Seconds between two syncs of an entry; None is `RESYNC`. See Reconciler.
             check: Checks the keys that are due together first; see Reconciler.
         """
         self._lifecycle = lifecycle
@@ -97,7 +99,14 @@ class SharedEntries(Mapping[K, V]):
         self._values: dict[K, V] = {}
         self._entries: dict[K, _Entry[V]] = {}
         self._reconciler = Reconciler(
-            lifecycle.sync, self._values, action=action, release=release, backoff=backoff, refresh=True, check=check
+            lifecycle.sync,
+            self._values,
+            action=action,
+            release=release,
+            backoff=backoff,
+            refresh=True,
+            interval=interval,
+            check=check,
         )
 
     @asynccontextmanager

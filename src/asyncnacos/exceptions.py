@@ -37,7 +37,8 @@ class AuthError(NacosError):
 
 
 class ConflictError(NacosError):
-    """What an operation relied on has changed: a compare-and-swap publish found other content, or a lease was lost."""
+    """What an operation relied on does not hold: a compare-and-swap publish found other content, a lease was lost,
+    or the version of an MCP server to publish exists already."""
 
 
 class LockLostError(ConflictError):

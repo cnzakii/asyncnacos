@@ -1,12 +1,14 @@
+import time
 import uuid
+from typing import Any
 
 import pytest
-from support.nacos_server import NacosServer
+from support.nacos_server import NacosServer, read_too_early
 
 from asyncnacos.auth import PasswordAuth
 from asyncnacos.exceptions import ServerError, UnsupportedError
 from asyncnacos.naming import Instance
-from asyncnacos.sync import SyncConfigClient, SyncLockClient, SyncNamingClient
+from asyncnacos.sync import SyncConfigClient, SyncLockClient, SyncMcpRegistryClient, SyncNamingClient
 
 pytestmark = pytest.mark.nacos
 
@@ -55,6 +57,42 @@ def test_naming_registers_lists_and_subscribes(
         [("10.1.0.1", 8001)],
         [("10.1.0.1", 8001)],
     )
+
+
+def _publish(mcp: SyncMcpRegistryClient, name: str, *, version: str, tools: list[dict[str, Any]]) -> None:
+    """Publish a version and return once the server reads it, which 3.3.1 may fail to for a moment."""
+    try:
+        mcp.publish(name, version=version, tools=tools)
+    except ServerError as exc:
+        if not read_too_early(exc):
+            raise
+    while True:
+        try:
+            if mcp.get(name, version=version) is not None:
+                return
+        except ServerError as exc:
+            if not read_too_early(exc):
+                raise
+        time.sleep(0.1)
+
+
+def test_mcp_publishes_registers_and_reads_on_nacos_3_and_fails_before(
+    nacos_server: NacosServer, credentials: PasswordAuth | None, name: str
+) -> None:
+    tool = {"name": "add", "inputSchema": {"type": "object"}}
+
+    with SyncMcpRegistryClient(servers=[str(nacos_server.address)], auth=credentials, timeout=10) as mcp:
+        if nacos_server.version == 2:
+            with pytest.raises(UnsupportedError):
+                mcp.get(name)
+            return
+        _publish(mcp, name, version="1.0.0", tools=[tool])
+        with mcp.register(name, "10.1.0.1", 8001, version="1.0.0"), mcp.subscribe(name) as infos:
+            info = next(infos)
+            read = mcp.get(name, version="1.0.0")
+
+    assert info is not None
+    assert (info, [each.url for each in info.endpoints], info.tools) == (read, ["http://10.1.0.1:8001/mcp"], (tool,))
 
 
 def test_lock_excludes_other_owners_on_nacos_3_3_and_fails_before(

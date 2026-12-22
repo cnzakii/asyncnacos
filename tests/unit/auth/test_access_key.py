@@ -75,6 +75,31 @@ def test_lock_sends_only_the_access_key() -> None:
     assert _auth(region_id="cn-hangzhou").headers(Resource(module="lock", name="k")) == {"ak": "ak1"}
 
 
+def test_ai_signs_namespace_group_and_timestamp_as_config_does() -> None:
+    headers = _auth().headers(Resource(module="ai", namespace="ns1", group="DEFAULT_GROUP", name="server"))
+
+    assert headers == {
+        "Spas-AccessKey": "ak1",
+        "Timestamp": "1700000000123",
+        "Spas-Signature": "5B+S0CKCFsQAX6Y31fopWzD76yY=",
+    }
+
+
+def test_ai_signs_a_blank_namespace_too_unlike_config() -> None:
+    ai = _auth().headers(Resource(module="ai", group="DEFAULT_GROUP"))["Spas-Signature"]
+    config = _auth().headers(Resource(module="config", group="DEFAULT_GROUP"))["Spas-Signature"]
+
+    # HMAC-SHA1 of "+DEFAULT_GROUP+1700000000123" with the key "sk1".
+    assert (ai, ai != config) == ("t0KqBiw79+IT07mH8RJtqE3roNw=", True)
+
+
+def test_ai_v4_signs_with_the_derived_key() -> None:
+    headers = _auth(region_id="cn-hangzhou").headers(Resource(module="ai", namespace="ns1", group="DEFAULT_GROUP"))
+
+    assert headers["signatureVersion"] == "v4"
+    assert headers["Spas-Signature"] == "5+m00E6leG7qESTlNE1HPqb5yyY="
+
+
 def test_config_v4_signs_with_the_derived_key() -> None:
     headers = _auth(region_id="cn-hangzhou").headers(Resource(module="config", namespace="ns1", group="DEFAULT_GROUP"))
 

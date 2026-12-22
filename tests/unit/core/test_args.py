@@ -68,6 +68,14 @@ def test_the_arguments_of_a_connection_alone_are_validated_as_the_others() -> No
     assert settings == Settings(servers=settings.servers, timeout=5.0)
 
 
+def test_a_client_of_connection_arguments_may_give_a_namespace_of_its_own_which_is_validated() -> None:
+    settings = Settings.from_connection_args("dev", servers=["h"])
+
+    assert settings == Settings(servers=settings.servers, namespace="dev")
+    with pytest.raises(ValueError, match=r"\$\.namespace"):
+        Settings.from_connection_args("a b", servers=["h"])
+
+
 @pytest.mark.parametrize(
     ("arguments", "match"),
     [

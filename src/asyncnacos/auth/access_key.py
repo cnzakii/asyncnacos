@@ -24,8 +24,8 @@ _V4_KEY_SUFFIX = "aliyun_v4_request"
 class AccessKeyAuth:
     """Signs each request with an access key and a secret key; `login` yields the provider itself as the signer.
 
-    Config requests carry `Spas-AccessKey`, `Timestamp` and `Spas-Signature`; naming requests carry `ak`, `data`
-    and `signature`; lock requests carry `ak` only. With a region, `signatureVersion: v4` is added where a
+    Config and AI requests carry `Spas-AccessKey`, `Timestamp` and `Spas-Signature`; naming requests carry `ak`,
+    `data` and `signature`; lock requests carry `ak` only. With a region, `signatureVersion: v4` is added where a
     signature is made, which then uses a key derived from the secret key.
     """
 
@@ -78,11 +78,12 @@ class AccessKeyAuth:
         timestamp = str(int(now * 1000))
         key = self._secret_key if self._region_id is None else self._v4_key(now, self._region_id)
         version = {} if self._region_id is None else {"signatureVersion": "v4"}
-        if resource.module == "config":
-            signature = _sign(_config_text(resource, timestamp), key)
-            return {**version, "Spas-AccessKey": self._access_key, "Timestamp": timestamp, "Spas-Signature": signature}
-        data = _naming_data(resource, timestamp)
-        return {**version, "ak": self._access_key, "data": data, "signature": _sign(data, key)}
+        if resource.module == "naming":
+            data = _naming_data(resource, timestamp)
+            return {**version, "ak": self._access_key, "data": data, "signature": _sign(data, key)}
+        text = _config_text(resource, timestamp) if resource.module == "config" else _ai_text(resource, timestamp)
+        signature = _sign(text, key)
+        return {**version, "Spas-AccessKey": self._access_key, "Timestamp": timestamp, "Spas-Signature": signature}
 
     def __repr__(self) -> str:
         return f"AccessKeyAuth(access_key={self._access_key!r}, region_id={self._region_id!r})"
@@ -98,6 +99,12 @@ class AccessKeyAuth:
 def _config_text(resource: Resource, timestamp: str) -> str:
     scope = f"{resource.namespace}+{resource.group}" if resource.namespace.strip() else resource.group
     return f"{scope}+{timestamp}" if scope.strip() else timestamp
+
+
+def _ai_text(resource: Resource, timestamp: str) -> str:
+    # Unlike a configuration, an AI request signs its namespace and group even when they are blank; see
+    # alibaba/nacos@3.3.1:client-basic/src/main/java/com/alibaba/nacos/client/auth/ram/injector/AiResourceInjector.java:69
+    return f"{resource.namespace}+{resource.group}+{timestamp}"
 
 
 def _naming_data(resource: Resource, timestamp: str) -> str:

@@ -7,10 +7,11 @@ code map and the invariants that every change keeps. [RELEASING.md](RELEASING.md
 covers releases.
 
 `asyncnacos` is an async client for Nacos 2.x and 3.x over gRPC: `config`,
-`naming` and `lock` under `src/asyncnacos`, built on `core` and `transport`,
-with blocking clients in `sync`. Unit tests in `tests/unit` mirror the source
-and run on the fakes in `tests/support`; `tests/integration` runs against the
-servers of `tests/integration/compose.yaml`.
+`naming`, `lock` and `ai` (the MCP registry) under `src/asyncnacos`, built on
+`core` and `transport`, with blocking clients in `sync`. Unit tests in
+`tests/unit` mirror the source and run on the fakes in `tests/support`;
+`tests/integration` runs against the servers of
+`tests/integration/compose.yaml`.
 
 ## Rules for agents
 

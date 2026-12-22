@@ -1,6 +1,6 @@
 import pytest
 
-from asyncnacos.protocol.messages import config, connection, lock, naming
+from asyncnacos.protocol.messages import config, connection, lock, mcp, naming
 from asyncnacos.protocol.messages.base import Request
 
 # The response each request expects, as the Java server answers a request and the Java client answers a push.
@@ -31,12 +31,15 @@ _RESPONSES = {
     "NamingFuzzyWatchChangeNotifyRequest": "NamingFuzzyWatchChangeNotifyResponse",
     "LockOperationRequest": "LockOperationResponse",
     "LockNotificationRequest": "LockNotificationResponse",
+    "QueryMcpServerRequest": "QueryMcpServerResponse",
+    "ReleaseMcpServerRequest": "ReleaseMcpServerResponse",
+    "McpServerEndpointRequest": "McpServerEndpointResponse",
 }
 
 _REQUESTS = sorted(
     (
         item
-        for module in (config, connection, lock, naming)
+        for module in (config, connection, lock, mcp, naming)
         for item in map(vars(module).get, module.__all__)
         if isinstance(item, type) and issubclass(item, Request)
     ),
