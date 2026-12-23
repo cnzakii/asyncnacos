@@ -388,3 +388,26 @@ async def test_a_client_that_cannot_find_its_local_address_connects_without_it(
                 response = await connection.request(HealthCheckRequest(), headers={}, timeout=1.0)
 
     assert (response, {item.client_ip for item in nacos.received}) == (HealthCheckResponse(), {""})
+
+
+async def test_an_answer_to_a_push_whose_stream_has_ended_is_dropped(
+    nacos: FakeNacos, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("DEBUG", logger="asyncnacos")
+    opened: list[Connection] = []
+
+    async def answer_late(request: Request[Any]) -> Response | None:
+        server_side = await nacos.connected()
+        server_side.drop()
+        await server_side.closed.wait()
+        # The server answers this after it has ended the stream, so the client knows of the end by then.
+        await opened[0].request(HealthCheckRequest(), headers={}, timeout=1.0)
+        return ConfigChangeNotifyResponse()
+
+    with anyio.fail_after(5):
+        async with _open(nacos, answer_late) as connection:
+            opened.append(connection)
+            await (await nacos.connected()).send(ConfigChangeNotifyRequest())
+            await connection.wait_closed()
+
+    assert "Could not send a ConfigChangeNotifyResponse" in caplog.text

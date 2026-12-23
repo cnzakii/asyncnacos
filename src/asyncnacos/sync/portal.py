@@ -48,9 +48,7 @@ class EventLoop(_Base):
     ) -> asyncio.Handle:
         try:
             return super().call_soon_threadsafe(callback, *args, context=context)
-        except RuntimeError:
-            if not self.is_closed():
-                raise
+        except RuntimeError:  # Only a closed loop raises it.
             return asyncio.Handle(callback, args, self, context)
 
 

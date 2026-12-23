@@ -257,6 +257,49 @@ def test_a_context_still_entering_when_the_client_closes_raises_runtime_error() 
             entered.result(timeout=5)
 
 
+def test_a_context_entered_past_the_closing_of_the_client_leaves_without_waiting_for_its_block() -> None:
+    client = _Client()
+    entering, closed = threading.Event(), threading.Event()
+    left: list[BaseException | None] = []
+
+    def enter(portal: Portal) -> bool:
+        with portal.enter(client.granted_late, entering, left):
+            return closed.wait(5)
+
+    with ThreadPoolExecutor(1) as executor:
+        with Portal(client, name="Test") as portal:
+            entered = executor.submit(enter, portal)
+            assert entering.wait(5)
+        ended = list(left)
+        closed.set()
+
+        # The client closed, and the context left, while the block was still running.
+        assert (ended, entered.result(timeout=5)) == ([None], True)
+
+
+def test_an_iteration_ends_when_another_thread_leaves_its_block() -> None:
+    client = _Client()
+    waiting = threading.Event()
+
+    @asynccontextmanager
+    async def silent() -> AsyncGenerator[AsyncIterator[int]]:
+        async def values() -> AsyncGenerator[int]:
+            waiting.set()
+            await anyio.sleep_forever()
+            yield 0
+
+        yield values()
+
+    with ThreadPoolExecutor(1) as executor, Portal(client, name="Test") as portal:
+        with portal.iterate(silent) as values:
+            following = executor.submit(list, values)
+            assert waiting.wait(5)
+        seen = following.result(timeout=5)
+        after = portal.call(client.echo, 1)
+
+    assert (seen, after) == ([], 1)
+
+
 def test_entering_while_open_raises_and_entering_after_leaving_starts_again() -> None:
     client = _Client()
     portal = Portal(client, name="Test")
