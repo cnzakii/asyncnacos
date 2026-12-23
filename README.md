@@ -16,14 +16,14 @@
 
 ## Features
 
-| Service                                 | What you can do                                               | Nacos |
-| --------------------------------------- | ------------------------------------------------------------- | :---: |
-| [Configuration](#configuration)         | Read, publish, compare and swap, watch, encrypt               | 2.3+  |
-| [Service discovery](#service-discovery) | Register, list, subscribe, pick a healthy instance            | 2.3+  |
-| Fuzzy watch                             | Follow the configurations or services that match a pattern    | 3.0+  |
-| [Distributed locks](#distributed-locks) | Lock a block or hold a lease, with automatic renewal          | 3.3+  |
-| [MCP registry](#mcp-registry)           | Publish MCP servers, register their addresses, follow changes | 3.0+  |
-| [Prompt registry](#prompt-registry)     | Read prompts by version or label, follow changes              | 3.2+  |
+| Service                                 | What you can do                                               |
+| --------------------------------------- | ------------------------------------------------------------- |
+| [Configuration](#configuration)         | Read, publish, compare and swap, watch, encrypt               |
+| [Service discovery](#service-discovery) | Register, list, subscribe, pick a healthy instance            |
+| Fuzzy watch                             | Follow the configurations or services that match a pattern    |
+| [Distributed locks](#distributed-locks) | Lock a block or hold a lease, with automatic renewal          |
+| [MCP registry](#mcp-registry)           | Publish MCP servers, register their addresses, follow changes |
+| [Prompt registry](#prompt-registry)     | Read prompts by version or label, follow changes              |
 
 - Built for asyncio: `async with` and `async for`, no callbacks.
 - A [blocking API](#blocking-api) with the same clients.
@@ -50,8 +50,7 @@ Or with pip:
 pip install asyncnacos
 ```
 
-It needs CPython 3.11 to 3.14 on Linux, macOS or Windows, and a Nacos server of
-version 2.3.2 or later, or 3.0.3 or later for Nacos 3.
+It runs on CPython 3.11 to 3.14, on Linux, macOS and Windows.
 
 ## Quick start
 
@@ -85,6 +84,22 @@ asyncio.run(main())
 
 It prints `debug: true`. Edit `app.yaml` in the console at
 <http://127.0.0.1:8848/nacos>, and it prints the new content.
+
+## Compatibility
+
+|                                                | Nacos 2.3 – 2.5 | Nacos 3.0 – 3.2 | Nacos 3.3 |
+| ---------------------------------------------- | :-------------: | :-------------: | :-------: |
+| Configuration: read, publish, watch, filters   |       ✅        |       ✅        |    ✅     |
+| Service discovery: register, subscribe, select |       ✅        |       ✅        |    ✅     |
+| Fuzzy watch                                    |       —         |       ✅        |    ✅     |
+| Distributed locks                              |       —         |       —         |    ✅     |
+| MCP registry: publish, register, read, follow  |       —         |       ✅        |    ✅     |
+| Prompt registry: read, follow                  |       —         |    3.2 only     |    ✅     |
+| Other AI registries (A2A, skills)              |       —         |       —         |    —      |
+
+The oldest supported releases are 2.3.2 and 3.0.3. A feature that the server
+lacks raises `UnsupportedError`, except locks on Nacos 3.0 to 3.2, which raise
+`ServerError`.
 
 ## Connecting
 
