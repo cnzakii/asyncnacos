@@ -1,7 +1,7 @@
 <h1 align="center">asyncnacos</h1>
 
 <p align="center">
-  <strong>An async-first Python client for <a href="https://nacos.io">Nacos</a>: configuration, service discovery and distributed locks.</strong>
+  <strong>An async-first Python client for <a href="https://nacos.io">Nacos</a>: configuration, service discovery, distributed locks, and the MCP and Prompt registries.</strong>
 </p>
 
 <p align="center">
@@ -430,6 +430,10 @@ async with registry.subscribe("calculator") as updates:
 After Nacos restarts, `endpoints` may be empty until the processes have
 registered again and the next read finds them.
 
+A version holds letters, digits and `_-.:` only. SemVer build metadata, as in
+`1.0.0+build`, raises `ValueError`, because Nacos would take such a version and
+never find it again. Nacos refuses names of more than 50 characters.
+
 The releases of Nacos differ:
 
 - The first version of a name is its latest. After that, Nacos 3.3 returns as
@@ -492,7 +496,7 @@ The server decides what is returned:
 - Once the latest version is taken offline, Nacos 3.3 makes another the latest,
   while Nacos 3.2 returns None for the latest until a new one is published.
 
-A server before 3.2 refuses each read with a `ServerError` of code 302.
+On a server before 3.2, each read raises `UnsupportedError`.
 
 ## Local snapshots and failover
 
@@ -506,8 +510,15 @@ With storage, the client saves what it reads under `snapshot/` and returns it
 when no server answers. Files that an operator writes under `failover/` take
 precedence over the server: for example
 `failover/public/config/DEFAULT_GROUP/app.yaml` for a configuration, or
-`failover/public/naming/DEFAULT_GROUP/orders.json` for a service. Pass your
-own `Storage` to keep the data elsewhere.
+`failover/public/naming/DEFAULT_GROUP/orders.json` for a service. The file of a
+configuration is its content, and that of a service is a JSON array of
+instances, of which only `ip` and `port` are required:
+
+```json
+[{"ip": "10.0.0.1", "port": 8080, "weight": 2.0, "metadata": {"zone": "a"}}]
+```
+
+Pass your own `Storage` to keep the data elsewhere.
 
 ## Errors
 
@@ -561,11 +572,11 @@ blocking clients take care of this themselves.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development and testing,
-[ARCHITECTURE.md](ARCHITECTURE.md) for the design, and
-[RELEASING.md](RELEASING.md) for releases. Report security issues as described
-in [SECURITY.md](SECURITY.md).
+See [CONTRIBUTING.md](https://github.com/cnzakii/asyncnacos/blob/main/CONTRIBUTING.md) for development and testing,
+[ARCHITECTURE.md](https://github.com/cnzakii/asyncnacos/blob/main/ARCHITECTURE.md) for the design, and
+[RELEASING.md](https://github.com/cnzakii/asyncnacos/blob/main/RELEASING.md) for releases. Report security issues as described
+in [SECURITY.md](https://github.com/cnzakii/asyncnacos/blob/main/SECURITY.md).
 
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/cnzakii/asyncnacos/blob/main/LICENSE)

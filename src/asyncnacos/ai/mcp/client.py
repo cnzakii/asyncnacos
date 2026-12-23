@@ -183,8 +183,9 @@ class McpRegistryClient:
         same few milliseconds may fail likewise.
 
         Args:
-            name: The name of the MCP server: letters, digits and `-_/.`.
-            version: The version, which must not exist yet; not blank, without whitespace.
+            name: The name of the MCP server: letters, digits and `-_/.`; the server refuses more than 50.
+            version: The version, which must not exist yet: letters, digits and `_-.:`. SemVer build metadata,
+                as in `1.0.0+build`, is not possible: the server would take it and never find it again.
             description: What the MCP server is for.
             tools: The tools, each as the JSON object of the MCP protocol, with `name` and `inputSchema` at
                 least, such as the `model_dump(by_alias=True)` of a tool of an MCP library. They are sent as

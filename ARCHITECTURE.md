@@ -66,7 +66,8 @@ those above it in this list; the services never import each other.
   says when it recovers; what it cannot recover from still raises.
 - Whether the server supports a feature comes from the abilities it declares at
   connection, never from its version number. Where the abilities cannot tell,
-  document the requirement instead of probing the version.
+  its answer that it has no handler for the request does, as an
+  `UnsupportedError`.
 - Extension points are objects passed to a client, typed by a Protocol, not
   registries or configuration strings.
 - The blocking API in `sync` wraps the async clients; it adds no behavior of

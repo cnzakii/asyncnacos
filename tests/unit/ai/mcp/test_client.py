@@ -66,6 +66,9 @@ async def test_the_entry_points_validate_their_arguments_before_sending(nacos: F
                 await mcp.get("calc", version=" ")
             with pytest.raises(ValueError, match=r"\$\.version"):
                 await mcp.publish("calc", version="")
+            # The server would take it and never find it again.
+            with pytest.raises(ValueError, match=r"\$\.version"):
+                await mcp.publish("calc", version="1.0.0+build.5")
             with pytest.raises(ValueError, match=r"\$\.transport"):
                 await mcp.publish("calc", version="1", transport=stdio)
             # What an MCP library dumps without its aliases.

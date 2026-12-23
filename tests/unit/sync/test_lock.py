@@ -204,6 +204,17 @@ def test_without_renewal_the_lease_is_lost_when_its_ttl_runs_out(nacos: FakeNaco
     assert locks.operations == [_ACQUIRE]
 
 
+@pytest.mark.parametrize("method", ["acquire", "try_acquire"])
+def test_an_acquired_lease_without_renewal_is_lost_when_its_ttl_runs_out(nacos: FakeNacos, method: str) -> None:
+    locks = _Locks(nacos)
+
+    with _client(nacos) as client:
+        lease = getattr(client, method)("k", ttl=0.2, renew=False)
+        _until(lambda: not lease.held)
+
+    assert _ACQUIRE in locks.operations
+
+
 def test_a_wait_past_the_timeout_raises_timeout_error_and_leaves_the_queue(nacos: FakeNacos) -> None:
     locks = _Locks(nacos)
     locks.holders["k"] = "other"

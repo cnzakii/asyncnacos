@@ -1,6 +1,6 @@
 import pytest
 
-from asyncnacos.exceptions import AuthError, ProtocolError, ServerError, UnavailableError
+from asyncnacos.exceptions import AuthError, ProtocolError, ServerError, UnavailableError, UnsupportedError
 from asyncnacos.protocol.messages.config import ConfigQueryRequest, ConfigQueryResponse
 from asyncnacos.protocol.messages.connection import ErrorResponse, HealthCheckResponse
 from asyncnacos.transport.rpc import check_response
@@ -31,6 +31,17 @@ def test_checked_raises_server_error_with_the_error_code(response) -> None:
         check_response(ConfigQueryRequest(), response)
 
     assert (caught.value.code, caught.value.status) == (300, None)
+
+
+def test_checked_raises_unsupported_for_a_request_the_server_has_no_handler_for() -> None:
+    answer = ErrorResponse(result_code=500, error_code=302, message="RequestHandler Not Found")
+
+    with pytest.raises(
+        UnsupportedError, match="does not support ConfigQueryRequest: RequestHandler Not Found"
+    ) as caught:
+        check_response(ConfigQueryRequest(), answer)
+
+    assert caught.value.code == 302
 
 
 def test_checked_rejects_a_success_of_another_type() -> None:

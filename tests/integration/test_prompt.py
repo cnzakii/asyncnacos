@@ -6,11 +6,9 @@ from support.nacos_server import NacosServer, PromptAdmin
 
 from asyncnacos.ai import Prompt, PromptClient, PromptVariable
 from asyncnacos.auth import PasswordAuth
-from asyncnacos.exceptions import ServerError
+from asyncnacos.exceptions import UnsupportedError
 
 pytestmark = [pytest.mark.nacos, pytest.mark.anyio]
-
-_NO_HANDLER = 302
 
 
 @pytest.fixture
@@ -91,10 +89,10 @@ async def test_a_server_before_3_2_refuses_each_read(
     with anyio.fail_after(30):
         async with _client(nacos_server, credentials) as prompts:
             healthy = await prompts.is_healthy()
-            with pytest.raises(ServerError) as got:
+            with pytest.raises(UnsupportedError):
                 await prompts.get("asyncnacos-unsupported")
-            with pytest.raises(ServerError) as followed:
+            with pytest.raises(UnsupportedError):
                 async with prompts.subscribe("asyncnacos-unsupported"):
                     raise AssertionError
 
-    assert (healthy, got.value.code, followed.value.code) == (True, _NO_HANDLER, _NO_HANDLER)
+    assert healthy

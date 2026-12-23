@@ -7,7 +7,7 @@ from support.fake_nacos import PORT_OFFSET, FakeNacos
 from support.tasks import library_tasks
 
 from asyncnacos.ai import Prompt, PromptClient, PromptVariable
-from asyncnacos.exceptions import ServerError
+from asyncnacos.exceptions import ServerError, UnsupportedError
 from asyncnacos.protocol import Response
 from asyncnacos.protocol.messages import prompt as wire
 from asyncnacos.protocol.messages.config import ConfigChangeNotifyRequest
@@ -103,12 +103,22 @@ async def test_get_returns_none_for_404_and_raises_other_failures(nacos: FakeNac
     with anyio.fail_after(5):
         async with _client(nacos) as prompts:
             missing = await prompts.get("translator")
-            # What a server before 3.2 answers.
-            nacos.handle(wire.QueryPromptRequest, _refused(302))
+            nacos.handle(wire.QueryPromptRequest, _refused(500))
             with pytest.raises(ServerError, match="refused") as caught:
                 await prompts.get("translator")
 
-    assert (missing, caught.value.code) == (None, 302)
+    assert (missing, caught.value.code) == (None, 500)
+
+
+async def test_a_server_without_the_registry_raises_unsupported(nacos: FakeNacos) -> None:
+    # The fake has no handler for the request, and answers as a server before 3.2.
+    with anyio.fail_after(5):
+        async with _client(nacos) as prompts:
+            with pytest.raises(UnsupportedError):
+                await prompts.get("translator")
+            with pytest.raises(UnsupportedError):
+                async with prompts.subscribe("translator"):
+                    raise AssertionError
 
 
 async def test_leaving_the_client_ends_the_subscriptions_and_closes_the_connection(nacos: FakeNacos) -> None:

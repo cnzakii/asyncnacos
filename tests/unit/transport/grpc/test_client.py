@@ -29,6 +29,7 @@ from asyncnacos.protocol.messages.connection import (
     ServerCheckRequest,
 )
 from asyncnacos.transport.address import Address
+from asyncnacos.transport.grpc import client as client_module
 from asyncnacos.transport.grpc import connect_grpc
 from asyncnacos.transport.grpc import connection as connection_module
 from asyncnacos.transport.rpc import PushHandler, Rpc, Session
@@ -664,6 +665,31 @@ async def test_a_connection_the_server_drops_right_after_the_handshake_counts_as
             gap = anyio.current_time() - dropped
 
     assert gap >= delay
+
+
+async def test_the_client_reconnects_at_once_when_a_connection_that_lasted_is_lost(
+    nacos: FakeNacos, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Every connection counts as one that lasted, as when a server restarts.
+    monkeypatch.setattr(client_module, "_STABLE", 0.0)
+
+    with anyio.fail_after(5):
+        async with _connect([nacos.address], backoff=Backoff(initial=60, maximum=60)):
+            (await nacos.connected()).drop()
+            await nacos.connected(2)
+
+
+async def test_a_connection_in_use_is_not_health_checked(nacos: FakeNacos) -> None:
+    nacos.handle(ConfigQueryRequest, _Script())
+    keepalive = 0.5
+
+    with anyio.fail_after(5):
+        async with _connect([nacos.address], keepalive=keepalive) as rpc:
+            end = anyio.current_time() + 2 * keepalive
+            while anyio.current_time() < end:
+                await rpc.request(ConfigQueryRequest(data_id="d"), resource=_RESOURCE)
+
+    assert "HealthCheckRequest" not in nacos.received_types()
 
 
 async def test_passing_health_checks_keep_the_connection(nacos: FakeNacos) -> None:

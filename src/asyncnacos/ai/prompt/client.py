@@ -37,8 +37,7 @@ class PromptClient:
     `subscribe`; publishing prompts and filling in their templates are not the client's work.
 
     The Prompt registry needs Nacos 3.2 or later. A server declares no ability for it, so an earlier one is not
-    told apart when the client connects: it refuses each read with a ServerError of code 302,
-    `RequestHandler Not Found`.
+    told apart when the client connects, but by the first read, which raises UnsupportedError.
 
     A prompt is private to its owner by default, so an account that may only read, on a server with
     authentication on, can get None for a prompt that exists; see
@@ -123,7 +122,8 @@ class PromptClient:
             ValueError: An argument is blank, or both `version` and `label` are given.
             UnavailableError: No server answered.
             AuthError: The server refused the permission.
-            ServerError: The server answered with another failure; code 302 from one before Nacos 3.2.
+            UnsupportedError: The server has no Prompt registry, as before Nacos 3.2.
+            ServerError: The server answered with another failure.
         """
         wanted = _query(key, version, label)
         opened = self._opened
@@ -140,7 +140,8 @@ class PromptClient:
         wait for the next value that is cancelled, as by a timeout, loses nothing, and the iteration goes on.
 
         Subscriptions of one key, version and label share their reads. A read that fails is retried in the
-        background, and the iteration keeps the last value meanwhile.
+        background, and the iteration keeps the last value meanwhile. If the client reconnects to a server
+        without a Prompt registry, the iteration raises.
 
         Args:
             key: The key of the prompt.
@@ -151,7 +152,9 @@ class PromptClient:
             ValueError: An argument is blank, or both `version` and `label` are given, on calling.
             UnavailableError: On entering, no server answered within the timeout.
             AuthError: On entering, the server refused the permission.
-            ServerError: On entering, the server answered with another failure; see `get`.
+            UnsupportedError: On entering, the server has no Prompt registry, as before Nacos 3.2; while
+                iterating, the client reconnected to such a server.
+            ServerError: On entering, the server answered with another failure.
         """
         return self._opened.subscriptions.subscribe(_query(key, version, label))
 

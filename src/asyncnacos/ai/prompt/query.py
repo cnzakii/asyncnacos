@@ -27,6 +27,7 @@ async def query(rpc: Rpc, namespace: str, wanted: PromptQuery, session: Session 
     Raises:
         UnavailableError: No server answered.
         AuthError: The server refused the permission.
+        UnsupportedError: The server has no Prompt registry.
         ServerError: The server answered with another failure.
     """
     request = wire.QueryPromptRequest(

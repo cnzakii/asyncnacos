@@ -3,10 +3,11 @@ from collections.abc import Mapping, Sequence
 import anyio
 import pytest
 from support.fake_nacos import FakeNacos, client_args
+from support.recording_auth import RecordingAuth
 from support.tasks import library_tasks
 
 from asyncnacos.naming import Instance, NamingClient, Page, ServiceInstance, ServiceKey, ServiceKeyEvent
-from asyncnacos.protocol import Response
+from asyncnacos.protocol import Resource, Response
 from asyncnacos.protocol.messages import naming as wire
 from asyncnacos.protocol.messages.config import ConfigChangeNotifyRequest
 
@@ -93,6 +94,41 @@ async def test_instances_and_select_one_keep_what_where_selects_and_select_one_a
             picked = await naming.select_one("orders", where=lambda instance: instance.port != 1, balancer=first)
 
     assert ([instance.port for instance in listed], picked and picked.port, offered) == ([2, 3, 4], 2, [[2, 4]])
+
+
+async def test_healthy_only_keeps_the_instances_that_callers_may_be_sent_to(nacos: FakeNacos) -> None:
+    nacos.handle(wire.ServiceQueryRequest, _queried)
+
+    with anyio.fail_after(5):
+        async with NamingClient(**client_args(nacos)) as naming:
+            healthy = await naming.list_instances("orders", healthy_only=True)
+
+    assert [instance.port for instance in healthy] == [1, 2, 4]
+
+
+async def test_requests_are_signed_for_what_they_act_on(nacos: FakeNacos) -> None:
+    nacos.handle(wire.PersistentInstanceRequest, lambda request, headers: wire.InstanceResponse(type=request.type))
+    nacos.handle(wire.ServiceQueryRequest, _queried)
+    nacos.handle(wire.SubscribeServiceRequest, _subscribed)
+    nacos.handle(wire.ServiceListRequest, lambda request, headers: wire.ServiceListResponse())
+    auth = RecordingAuth()
+    arguments = client_args(nacos, namespace="ns")
+    arguments["auth"] = auth
+
+    with anyio.fail_after(5):
+        async with NamingClient(**arguments) as naming:
+            auth.signed.clear()
+            await naming.list_services(group="g")
+            await naming.register_persistent("orders", A, group="g")
+            await naming.deregister_persistent("orders", A, group="g")
+            await naming.list_instances("orders", group="g")
+            async with naming.subscribe("orders", group="g"):
+                pass
+
+    listing, *others = auth.signed
+    assert listing == Resource(module="naming", namespace="ns", group="g")
+    # Both changes, the read, the subscription and its end.
+    assert others == [Resource(module="naming", namespace="ns", group="g", name="orders")] * 5
 
 
 async def test_list_services_returns_a_page_of_the_group(nacos: FakeNacos) -> None:
