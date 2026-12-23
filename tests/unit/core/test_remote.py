@@ -1,20 +1,32 @@
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from typing import Literal
+from typing import Any, Literal
 
 import anyio
 import msgspec
 import pytest
 from support.fake_http import FakeHttp, reply
-from support.fake_nacos import PORT_OFFSET, FakeNacos
+from support.fake_nacos import PORT_OFFSET, SERVER_ABILITIES, FakeNacos
 from support.helpers import unanswered
 from support.tasks import wait_all_tasks_blocked
 
+from asyncnacos.config import ConfigClient
 from asyncnacos.core.args import Settings
 from asyncnacos.core.remote import open_remote
 from asyncnacos.exceptions import AuthError
-from asyncnacos.protocol import Resource
-from asyncnacos.protocol.messages.connection import HealthCheckRequest, HealthCheckResponse
+from asyncnacos.lock import LockClient
+from asyncnacos.naming import NamingClient
+from asyncnacos.protocol import Request, Resource, Response
+from asyncnacos.protocol.messages.config import ConfigChangeNotifyRequest
+from asyncnacos.protocol.messages.connection import (
+    ClientDetectionRequest,
+    ClientDetectionResponse,
+    HealthCheckRequest,
+    HealthCheckResponse,
+    SetupAckRequest,
+)
+from asyncnacos.protocol.messages.lock import LockNotificationRequest
+from asyncnacos.protocol.messages.naming import NotifySubscriberRequest
 from asyncnacos.transport.address import Address
 from asyncnacos.transport.http import HttpxTransport
 from asyncnacos.transport.http.base import HttpTransport
@@ -203,3 +215,32 @@ async def test_without_a_transport_the_login_gets_an_httpx_transport_with_the_tl
 
     assert auth.given is not None
     assert isinstance(auth.given[0], HttpxTransport)
+
+
+@pytest.mark.parametrize(
+    ("client_type", "push"),
+    [
+        (ConfigClient, ConfigChangeNotifyRequest(data_id="d", group="g")),
+        (NamingClient, NotifySubscriberRequest()),
+        (LockClient, LockNotificationRequest()),
+    ],
+)
+async def test_a_push_that_arrives_before_the_client_is_ready_is_ignored(
+    nacos: FakeNacos, client_type: type[ConfigClient | NamingClient | LockClient], push: Request[Any]
+) -> None:
+    nacos.acknowledge = False
+
+    async def push_then_acknowledge() -> None:
+        connection = await nacos.connected()
+        await connection.send(push)
+        await connection.send(SetupAckRequest(ability_table=dict(SERVER_ABILITIES)))
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(push_then_acknowledge)
+            async with client_type(servers=[str(nacos.address)], grpc_port_offset=PORT_OFFSET, timeout=2.0):
+                # The client answers pushes in order, so an answer to the early one would come first.
+                await (await nacos.connected()).push(ClientDetectionRequest())
+
+    answers = [type(each.message) for each in nacos.received if isinstance(each.message, Response)]
+    assert answers == [ClientDetectionResponse]

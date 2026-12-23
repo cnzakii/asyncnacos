@@ -133,7 +133,7 @@ class Connection:
         """End the stream after answering the push in progress, within a short bound, then stop reading it."""
         with anyio.move_on_after(_CLOSE_TIMEOUT):
             async with self._write_lock:
-                await _end(self._call)
+                await _grpc(self._call.done_writing())
         self._reader.cancel()
 
     def __repr__(self) -> str:
@@ -365,10 +365,3 @@ async def _answer(request: Request[Any], handle: PushHandler) -> Response | None
     except Exception:
         _logger.exception("Could not handle a pushed %s; answering with an error", type(request).__name__)
         return ErrorResponse(result_code=500, error_code=_CLIENT_ERROR, message="Handle server request error")
-
-
-async def _end(call: grpc.aio.StreamStreamCall) -> None:
-    try:
-        await _grpc(call.done_writing())
-    except (grpc.aio.AioRpcError, asyncio.InvalidStateError) as exc:
-        _logger.debug("Could not end the stream: %r", exc)
