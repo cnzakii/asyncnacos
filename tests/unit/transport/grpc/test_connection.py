@@ -359,3 +359,32 @@ async def test_a_setup_that_the_server_does_not_acknowledge_within_the_timeout_f
     with anyio.fail_after(5), pytest.raises(UnavailableError, match="did not acknowledge the connection setup"):
         async with _open(nacos):
             raise AssertionError
+
+
+async def test_a_stream_that_the_server_ends_during_the_setup_fails_the_handshake(nacos: FakeNacos) -> None:
+    nacos.acknowledge = False
+
+    async def drop() -> None:
+        (await nacos.connected()).drop()
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(drop)
+            with pytest.raises(UnavailableError, match="closed the stream during the connection setup"):
+                async with _open(nacos):
+                    raise AssertionError
+
+
+async def test_a_client_that_cannot_find_its_local_address_connects_without_it(
+    nacos: FakeNacos, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unresolved(*args: Any, **kwargs: Any) -> Any:
+        raise OSError("no route")
+
+    with anyio.fail_after(5):
+        with monkeypatch.context() as patch:
+            patch.setattr(connection_module.socket, "getaddrinfo", unresolved)
+            async with _open(nacos) as connection:
+                response = await connection.request(HealthCheckRequest(), headers={}, timeout=1.0)
+
+    assert (response, {item.client_ip for item in nacos.received}) == (HealthCheckResponse(), {""})

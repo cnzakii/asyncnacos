@@ -13,6 +13,11 @@ User-visible changes to asyncnacos are recorded here.
 - `PromptClient` in `asyncnacos.ai`, with `SyncPromptClient`, to read and follow
   the prompts of the Prompt registry of Nacos 3.2 or later.
 
+### Changed
+
+- A request that the server has no handler for (error code 302) raises
+  `UnsupportedError` instead of `ServerError`.
+
 ## [0.1.1] - 2026-12-12
 
 ### Fixed

@@ -5,11 +5,12 @@ from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from typing import Any
 
+import msgspec
 import pytest
 from support.fake_config import md5
 from support.fake_nacos import PORT_OFFSET, FakeNacos, client_args
 
-from asyncnacos.config import ConfigItem
+from asyncnacos.config import ConfigDraft, ConfigItem
 from asyncnacos.protocol import Request, Response
 from asyncnacos.protocol.messages.config import (
     ConfigBatchListenRequest,
@@ -70,6 +71,33 @@ def test_methods_block_until_the_server_answers_and_return_what_the_async_client
     assert [(request.data_id, request.group, request.content) for request in published] == [("d", "g", "a: 1")]
 
 
+class _Upper:
+    """A filter that publishes in capitals and reads in lower case."""
+
+    def on_publish(self, draft: ConfigDraft) -> ConfigDraft:
+        return msgspec.structs.replace(draft, content=draft.content.upper())
+
+    def on_read(self, item: ConfigItem) -> ConfigItem:
+        return msgspec.structs.replace(item, content=item.content.lower())
+
+
+def test_a_publish_passes_every_argument_and_the_filters_on(nacos: FakeNacos) -> None:
+    nacos.handle(ConfigPublishRequest, lambda request, headers: ConfigPublishResponse())
+
+    with SyncConfigClient(filters=[_Upper()], app_name="orders", **client_args(nacos, namespace="ns")) as client:
+        client.publish("d", "a: 1", group="g", type="yaml", cas_md5="abc")
+
+    (request,) = [item.message for item in nacos.received if isinstance(item.message, ConfigPublishRequest)]
+    assert msgspec.structs.replace(request, request_id="") == ConfigPublishRequest(
+        data_id="d",
+        group="g",
+        tenant="ns",
+        content="A: 1",
+        cas_md5="abc",
+        addition_map={"type": "yaml", "encryptedDataKey": "", "appName": "orders"},
+    )
+
+
 def test_breaking_out_of_a_watch_and_leaving_it_stops_listening_on_the_server(nacos: FakeNacos) -> None:
     nacos.handle(ConfigQueryRequest, _query)
     nacos.handle(ConfigBatchListenRequest, _listen)
@@ -120,23 +148,42 @@ def _leave(context: AbstractContextManager[object]) -> None:
 
 
 @pytest.mark.parametrize(
-    ("call", "sent"),
+    ("call", "sent", "fields"),
     [
-        pytest.param(lambda client: client.remove("d"), ConfigRemoveRequest, id="remove"),
-        pytest.param(lambda client: _leave(client.fuzzy_watch("d*")), ConfigFuzzyWatchRequest, id="fuzzy-watch"),
-        pytest.param(lambda client: client.is_healthy(), HealthCheckRequest, id="is-healthy"),
+        pytest.param(
+            lambda client: client.remove("d", group="g"),
+            ConfigRemoveRequest,
+            {"data_id": "d", "group": "g"},
+            id="remove",
+        ),
+        pytest.param(
+            lambda client: _leave(client.watch("d", group="g")),
+            ConfigQueryRequest,
+            {"data_id": "d", "group": "g"},
+            id="watch",
+        ),
+        pytest.param(
+            lambda client: _leave(client.fuzzy_watch("d*", group_pattern="g*")),
+            ConfigFuzzyWatchRequest,
+            {"group_key_pattern": "public>>g*>>d*"},
+            id="fuzzy-watch",
+        ),
+        pytest.param(lambda client: client.is_healthy(), HealthCheckRequest, {}, id="is-healthy"),
     ],
 )
 def test_each_method_sends_the_request_of_its_async_counterpart(
-    nacos: FakeNacos, call: Callable[[SyncConfigClient], object], sent: type[Request[Any]]
+    nacos: FakeNacos, call: Callable[[SyncConfigClient], object], sent: type[Request[Any]], fields: dict[str, str]
 ) -> None:
+    nacos.handle(ConfigQueryRequest, _query)
+    nacos.handle(ConfigBatchListenRequest, _listen)
     nacos.handle(ConfigRemoveRequest, lambda request, headers: ConfigRemoveResponse())
     nacos.handle(ConfigFuzzyWatchRequest, lambda request, headers: ConfigFuzzyWatchResponse())
 
     with SyncConfigClient(**client_args(nacos)) as client:
         call(client)
 
-    assert sent.__name__ in nacos.received_types()
+    message = next(item.message for item in nacos.received if isinstance(item.message, sent))
+    assert {name: getattr(message, name) for name in fields} == fields
 
 
 def test_repr_names_the_async_client() -> None:

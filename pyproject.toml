@@ -5,12 +5,12 @@ build-backend = "hatchling.build"
 [project]
 name = "asyncnacos"
 dynamic = ["version"]
-description = "An async-first client for Nacos 2.x and 3.x: configuration, service discovery and distributed locks"
+description = "An async-first client for Nacos 2.x and 3.x: configuration, service discovery, locks, and the MCP and Prompt registries"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
-keywords = ["anyio", "asyncio", "configuration", "grpc", "nacos", "service-discovery"]
+keywords = ["anyio", "asyncio", "configuration", "grpc", "mcp", "nacos", "service-discovery"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Framework :: AnyIO",

@@ -82,15 +82,16 @@ async def test_a_published_server_is_read_with_its_definition_and_its_tools(
                 latest = await other.get(name)
             exact = await mcp.get(name, version="1.0.0")
             missing = await mcp.get(name, version="9.9.9")
-            await _publish(mcp, name, version="2.0.0", path="/sse", transport="sse")
-            second = await mcp.get(name, version="2.0.0")
+            # Every kind of character that a version may hold.
+            await _publish(mcp, name, version="2.0.0-rc.1_a:B", path="/sse", transport="sse")
+            second = await mcp.get(name, version="2.0.0-rc.1_a:B")
 
     # Nacos keeps the fields of a tool that it knows, which the title is not among.
     assert latest == McpServerInfo(
         name=name, version="1.0.0", description="A calculator", transport="streamable-http", tools=(_TOOL,)
     )
     assert (before, exact, missing) == (None, latest, None)
-    assert second == McpServerInfo(name=name, version="2.0.0", transport="sse")
+    assert second == McpServerInfo(name=name, version="2.0.0-rc.1_a:B", transport="sse")
 
 
 async def test_the_latest_version_is_the_first_then_what_the_server_makes_of_latest(

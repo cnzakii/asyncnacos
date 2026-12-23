@@ -288,6 +288,17 @@ async def test_remove_sends_the_key() -> None:
     assert fake.sent_of(ConfigRemoveRequest) == [ConfigRemoveRequest(data_id="d", group="g", tenant="ns")]
 
 
+async def test_a_publish_and_a_removal_are_signed_for_the_configuration() -> None:
+    fake = FakeRpc()
+    fake.connect()
+
+    async with _configs(fake) as configs:
+        await configs.publish(ConfigDraft(data_id="d", group="g", content="x"), cas_md5=None)
+        await configs.remove(_KEY)
+
+    assert [sent.resource for sent in fake.sent] == [_RESOURCE, _RESOURCE]
+
+
 async def test_is_healthy_says_whether_a_server_answers_a_health_check() -> None:
     fake = FakeRpc(timeout=0.05)
 

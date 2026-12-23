@@ -100,9 +100,8 @@ def test_prompts_are_read_on_nacos_3_2_and_refused_before(
 ) -> None:
     with SyncPromptClient(servers=[str(nacos_server.address)], auth=credentials, timeout=10) as prompts:
         if nacos_server.release < (3, 2):
-            with pytest.raises(ServerError) as refused:
+            with pytest.raises(UnsupportedError):
                 prompts.get(name)
-            assert refused.value.code == 302
             return
         PromptAdmin(nacos_server).publish(name, "1.0.0", "Hi")
         read = prompts.get(name)

@@ -3,7 +3,7 @@
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from typing import Any, Protocol, TypeVar
 
-from asyncnacos.exceptions import AuthError, ProtocolError, ServerError, UnavailableError
+from asyncnacos.exceptions import AuthError, ProtocolError, ServerError, UnavailableError, UnsupportedError
 from asyncnacos.protocol import Request, Resource, Response
 
 __all__ = ["PushHandler", "Rpc", "Session", "Signer", "check_response"]
@@ -18,6 +18,8 @@ answered with an error response.
 """
 
 _NO_RIGHT = 403
+# alibaba/nacos@3.3.1:core/src/main/java/com/alibaba/nacos/core/remote/grpc/GrpcRequestAcceptor.java:124
+_NO_HANDLER = 302
 
 
 class Session(Protocol):
@@ -77,8 +79,9 @@ class Rpc(Protocol):
         again, so that a successful answer certainly came on it.
 
         The exception tells what became of the request, and every caller decides by it alone: an answer is
-        returned; AuthError, ServerError and ProtocolError say that the server answered and refused; UnavailableError
-        raised as itself says that the server did nothing; UnansweredError says that the outcome is unknown.
+        returned; AuthError, UnsupportedError, ServerError and ProtocolError say that the server answered and refused;
+        UnavailableError raised as itself says that the server did nothing; UnansweredError says that the outcome is
+        unknown.
 
         Args:
             message: The request.
@@ -96,6 +99,7 @@ class Rpc(Protocol):
 
         Raises:
             AuthError: The server refused the permission (error code 403).
+            UnsupportedError: The server knows no such request (error code 302).
             ServerError: The server answered with another failure; `code` holds its error code.
             UnavailableError: The server did nothing: no session was ready within the timeout, the transport is
                 closed, or the server was still busy at the timeout. With `session`, at once when the server is
@@ -130,12 +134,17 @@ def check_response(message: Request[R], response: Response) -> R:
 
     Raises:
         AuthError: The error code is 403.
+        UnsupportedError: The error code is 302: the server has no handler for the request.
         UnavailableError: The error code is one of the `busy_codes` of the response: the server did nothing.
         ServerError: The result code is not 200.
         ProtocolError: The response is a success of another type than the one `message` names.
     """
     if response.error_code == _NO_RIGHT:
         raise AuthError(response.message or "The server refused the permission", code=response.error_code)
+    if response.error_code == _NO_HANDLER:
+        raise UnsupportedError(
+            f"The server does not support {type(message).__name__}: {response.message}", code=response.error_code
+        )
     if not response.success and response.error_code in response.busy_codes:
         raise UnavailableError(
             response.message or f"{type(message).__name__} found the server busy", code=response.error_code

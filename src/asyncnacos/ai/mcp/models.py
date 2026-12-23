@@ -8,10 +8,13 @@ __all__ = ["McpEndpoint", "McpServerInfo", "ServerKey", "ServerName", "Version"]
 
 # The rule of the server, alibaba/nacos@3.3.1:common/src/main/java/com/alibaba/nacos/common/paramcheck/ParamCheckRule.java:70-72
 ServerName = Annotated[str, msgspec.Meta(pattern=r"\A[a-zA-Z0-9_/.-]+\Z", max_length=128)]
-"""The name of an MCP server: not blank, at most 128 ASCII letters, digits and `-_/.`, as the server requires."""
+"""The name of an MCP server: not blank, at most 128 ASCII letters, digits and `-_/.`, as the server requires; it
+publishes none of more than 50."""
 
-Version = Annotated[str, msgspec.Meta(pattern=r"\A\S+\Z")]
-"""A version of an MCP server: not blank, without whitespace."""
+# The server takes any version, but keeps the definition as a configuration whose data id holds it, and cannot read
+# back one that breaks the rule of data ids, such as `1.0.0+build`; see ParamCheckRule.java:36
+Version = Annotated[str, msgspec.Meta(pattern=r"\A[A-Za-z0-9_.:-]+\Z")]
+"""A version of an MCP server: not blank, ASCII letters, digits and `_-.:`."""
 
 
 class ServerKey(msgspec.Struct, frozen=True, kw_only=True, order=True):
