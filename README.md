@@ -34,9 +34,9 @@
 - Typed exceptions and full type annotations.
 - Tested in CI against real servers, from Nacos 2.3.2 to 3.3.1.
 
-The official [nacos-sdk-python](https://github.com/nacos-group/nacos-sdk-python)
-feels like Java written in Python, with its builders, parameter objects and
-listeners. It also still has leaks as of 3.2.0.
+> The official [nacos-sdk-python](https://github.com/nacos-group/nacos-sdk-python)
+> feels like Java written in Python, with its builders, parameter objects and
+> listeners. It also still has leaks as of 3.2.0.
 
 ## Installation
 
