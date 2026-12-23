@@ -32,11 +32,11 @@ class Session(Protocol):
 
     @property
     def abilities(self) -> Mapping[str, bool]:
-        """The abilities of the server; empty for a server that does not negotiate them."""
+        """The abilities of the server. Empty if the server does not negotiate them."""
         ...
 
     async def wait_closed(self) -> None:
-        """Return once the connection has closed, for whatever reason."""
+        """Return once the connection has closed, for any reason."""
         ...
 
 
@@ -44,13 +44,13 @@ class Signer(Protocol):
     """Adds credentials to requests."""
 
     def headers(self, resource: Resource) -> Mapping[str, str]:
-        """Return the headers of one request on `resource`; their values are never logged."""
+        """Return the headers for one request on `resource`. Their values are never logged."""
         ...
 
     def refresh(self) -> None:
-        """Renew the credentials soon, because a server refused them; never waits.
+        """Ask for new credentials soon, because a server refused the current ones. This never waits.
 
-        A signer whose credentials cannot go stale does nothing, and one may ignore calls that come too often.
+        A signer whose credentials never expire does nothing. A signer may ignore calls that come too often.
         """
         ...
 
@@ -70,29 +70,33 @@ class Rpc(Protocol):
     ) -> R:
         """Send a request, signed for `resource`, and return its successful response.
 
-        Without `session`, the request waits for a session and is sent again, all within the timeout, when the
-        transport fails, when the server no longer knows the connection, which is replaced first, and when the
-        server answers that it is busy, with one of the `busy_codes` of the response, after each delay of the
-        backoff in turn. Neither a server that no longer knows the connection nor a busy one has handled the
-        request, but one that the transport failed on may have, so a request that is not `idempotent` is not sent
-        again after a transport failure. With `session`, the request goes on that session alone and is never sent
-        again, so that a successful answer certainly came on it.
+        Without `session`, the request waits for a session. Within the timeout, it is sent again when:
 
-        The exception tells what became of the request, and every caller decides by it alone: an answer is
-        returned; AuthError, UnsupportedError, ServerError and ProtocolError say that the server answered and refused;
-        UnavailableError raised as itself says that the server did nothing; UnansweredError says that the outcome is
-        unknown.
+        - the transport fails, unless `idempotent` is false, since the server may have handled the request;
+        - the server no longer knows the connection, which is replaced first;
+        - the server is busy, which it says with one of the `busy_codes` of the response. Each retry waits for the
+          next delay of the backoff.
+
+        In the last two cases the server has not handled the request.
+
+        With `session`, the request goes on that session alone and is never sent again, so a successful answer
+        certainly came on it.
+
+        The exception tells what became of the request, and every caller decides by it alone:
+
+        - AuthError, UnsupportedError, ServerError and ProtocolError: the server answered and refused.
+        - UnavailableError raised as itself: the server did nothing.
+        - UnansweredError: the outcome is unknown.
 
         Args:
             message: The request.
             resource: What the request acts on, for the signer.
-            headers: Extra headers of the request, such as `notify` of a configuration query; a header of the
-                signer replaces one of the same name.
-            timeout: Seconds for the whole request, retries included; None uses the timeout of the transport.
-            session: The session to send the request on, one that `sessions` yielded; None for any session.
-            idempotent: Whether a server that handles the request twice ends as if it handled it once, with the
-                same answer. False is for a request whose second handling fails or does harm, such as a
-                compare-and-swap.
+            headers: Extra headers of the request, such as `notify` of a configuration query. A header of the signer
+                replaces one of the same name.
+            timeout: Seconds for the whole request, retries included. None uses the timeout of the transport.
+            session: The session to send the request on, one that `sessions` yielded. None for any session.
+            idempotent: Whether the server may handle the request twice with the same end state and the same answer.
+                False is for a request whose second handling fails or does harm, such as a compare-and-swap.
 
         Returns:
             The response, of the type the request names.
@@ -101,12 +105,12 @@ class Rpc(Protocol):
             AuthError: The server refused the permission (error code 403).
             UnsupportedError: The server knows no such request (error code 302).
             ServerError: The server answered with another failure; `code` holds its error code.
-            UnavailableError: The server did nothing: no session was ready within the timeout, the transport is
-                closed, or the server was still busy at the timeout. With `session`, at once when the server is
-                busy, and when that session had closed or its server no longer knows it, which closes it: such a
-                session is over.
-            UnansweredError: The request was sent and its outcome is unknown: no answer came within the timeout,
-                or the session closed before the answer. Without `idempotent`, at once when the transport failed
+            UnavailableError: The server did nothing. Without `session`: no session was ready within the timeout,
+                the transport is closed, or the server was still busy at the timeout. With `session`, raised at
+                once: the server is busy, the session had closed, or the server no longer knows the session, which
+                closes it.
+            UnansweredError: The request was sent and its outcome is unknown: no answer came within the timeout, or
+                the session closed before the answer. Without `idempotent`, raised at once when the transport fails
                 after the request was sent.
             ProtocolError: The server answered with a message of another type.
         """

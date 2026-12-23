@@ -1,4 +1,4 @@
-"""SyncLockClient, the blocking client of the Nacos lock service, and SyncLease, a lock that it holds."""
+"""SyncLockClient, the blocking client of the Nacos lock service, and SyncLease, a lock it holds."""
 
 from collections.abc import AsyncGenerator
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, asynccontextmanager
@@ -14,35 +14,30 @@ __all__ = ["SyncLease", "SyncLockClient"]
 
 
 class SyncLease:
-    """A lock that a `SyncLockClient` holds; see `asyncnacos.lock.Lease` for when it is lost, and its limits.
+    """A lock held by a `SyncLockClient`; see `asyncnacos.lock.Lease` for when it is lost and for its limits.
 
-    A blocking body cannot be cancelled, so losing the lease never stops the code that holds it: check `held`
-    before each side effect that needs the lock.
+    Losing it does not stop your code: check `held` before each step that needs the lock.
 
     Attributes:
         key: The name of the lock.
     """
 
     def __init__(self, portal: Portal, lease: lock.Lease) -> None:
-        """Hold the lease of an async client; the client makes leases, not their users."""
+        """Wrap the lease of an async client. Only the client creates leases."""
         self.key = lease.key
         self._portal = portal
         self._lease = lease
 
     @property
     def held(self) -> bool:
-        """Whether the client still holds the lock: true until the lease is released or lost, or its TTL runs out.
-
-        It says what the client knows, which is behind the server by up to the TTL when the connection is cut.
-        """
+        """Whether the client still holds the lock, as far as it knows; see `asyncnacos.lock.Lease.held`."""
         return self._lease.held
 
     def release(self) -> None:
-        """Release the lock and stop renewing it; once released, calling again or leaving the block does nothing.
+        """Release the lock. Releasing it again does nothing.
 
         Raises:
-            LockLostError: The lease was lost, or its TTL has run out, on this call and every later one; the server
-                may have given the lock to another owner.
+            LockLostError: The lock was lost before its release. Every later call raises this too.
         """
         self._portal.call(self._lease.release)
 
@@ -51,36 +46,26 @@ class SyncLease:
 
 
 class SyncLockClient:
-    """A blocking client of the Nacos lock service, open while its `with` block runs.
+    """The blocking version of `asyncnacos.lock.LockClient`, which documents the methods.
 
-    It runs an `asyncnacos.lock.LockClient` on an event loop in a thread of its own, which entering starts and leaving
-    stops; see that class and its methods for what they do. A blocking body cannot be cancelled, so losing a lease
-    never stops it: the block raises LockLostError only when it ends, and the body should check `SyncLease.held`
-    before each side effect that needs the lock. The methods may be called from several threads at once. Called
-    outside the block, or from a thread that runs an event loop, they raise RuntimeError.
+    The client works only inside its `with` block. Methods raise RuntimeError outside it, or in a thread that runs
+    an event loop. Several threads can use the client at once.
     """
 
     def __init__(self, **kwargs: Unpack[ConnectionArgs]) -> None:
-        """Validate the arguments; nothing starts until the client is entered.
-
-        Args:
-            **kwargs: The arguments every client takes; see `ConnectionArgs`.
+        """Check the arguments, which are those of `asyncnacos.lock.LockClient`.
 
         Raises:
-            ValueError: An argument is missing, unknown, of the wrong type or out of range; `namespace` and
-                `storage`, which the other clients take, are unknown here.
+            ValueError: An argument is missing, unknown or invalid.
         """
         self._client = lock.LockClient(**kwargs)
         self._portal = Portal(self._client, name="SyncLockClient")
 
     def __enter__(self) -> Self:
-        """Start the event loop thread, connect and start the background work.
+        """Start the event loop thread and connect to a server, within the timeout.
 
         Raises:
-            UnavailableError: No server was ready within the timeout.
-            AuthError: The server refused the credentials.
-            ServerError: The login failed otherwise.
-            RuntimeError: The client is open already, or the calling thread runs an event loop.
+            RuntimeError: The client is already open, or the calling thread runs an event loop.
         """
         self._portal.__enter__()
         return self
@@ -93,26 +78,25 @@ class SyncLockClient:
     def lock(
         self, key: str, *, ttl: float = 30.0, renew: bool = True, timeout: float | None = None
     ) -> AbstractContextManager[SyncLease]:
-        """Hold a lock while the context is open; see `asyncnacos.lock.LockClient.lock`, with the same arguments.
+        """Hold a lock while the block runs; see `asyncnacos.lock.LockClient.lock`.
 
-        A blocking body cannot be cancelled: losing the lease does not stop it, and the block raises LockLostError
-        when it ends. Check `SyncLease.held` before each side effect that needs the lock.
+        Blocking code cannot be cancelled: if the lock is lost, LockLostError is raised only when the block ends. So
+        check `SyncLease.held` before each step that needs the lock.
         """
         return self._portal.enter(
             lambda: _held(self._portal, self._client.lock(key, ttl=ttl, renew=renew, timeout=timeout))
         )
 
     def acquire(self, key: str, *, ttl: float = 30.0, renew: bool = True, timeout: float | None = None) -> SyncLease:
-        """Return a lease of a lock, waiting for it; see `asyncnacos.lock.LockClient.acquire`, with the same arguments.
+        """Wait for a lock and return its lease; see `asyncnacos.lock.LockClient.acquire`.
 
-        Losing the lease stops nothing: check `SyncLease.held` before each side effect that needs the lock, and
-        release the lease in a `finally`.
+        Release the lease in a `finally`, and check `SyncLease.held` before each step that needs the lock.
         """
         lease = self._portal.call(self._client.acquire, key, ttl=ttl, renew=renew, timeout=timeout)
         return SyncLease(self._portal, lease)
 
     def try_acquire(self, key: str, *, ttl: float = 30.0, renew: bool = True) -> SyncLease | None:
-        """Return a lease of a lock if it is free now, else None; see `asyncnacos.lock.LockClient.try_acquire`."""
+        """Return a lease if the lock is free now, else None; see `asyncnacos.lock.LockClient.try_acquire`."""
         lease = self._portal.call(self._client.try_acquire, key, ttl=ttl, renew=renew)
         return None if lease is None else SyncLease(self._portal, lease)
 

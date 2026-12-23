@@ -1,4 +1,4 @@
-"""AddressServer, the server list that an address server publishes."""
+"""AddressServer, which gets the server list from an address server."""
 
 import logging
 from base64 import b64encode
@@ -23,24 +23,23 @@ _logger = logging.getLogger(__name__)
 
 
 class AddressServer:
-    """The server list that an address server publishes, polled at an interval."""
+    """Gets the server list from an address server and polls it for changes."""
 
     def __init__(
         self, url: str, *, refresh: float = 30.0, timeout: float = 3.0, http: HttpTransport | None = None
     ) -> None:
-        """Name the address server.
+        """Set the address server and how to poll it.
 
         Args:
-            url: The full URL of the list, with scheme, context path and query such as `namespace`. The answer is
-                plain text with one `host[:port]` per line. Credentials in the URL, as in
-                `http://user:password@host/...`, are sent in an `Authorization: Basic` header, and the URL is
-                requested, shown and logged without them.
+            url: The full URL of the list, including the scheme, path and query, such as `namespace`. The answer
+                must be plain text with one `host[:port]` per line. Credentials in the URL, as in
+                `http://user:password@host/...`, are sent in an `Authorization: Basic` header. The URL is requested,
+                shown and logged without them.
             refresh: Seconds between polls.
             timeout: Seconds that each poll may take.
-            http: The transport to poll with, which the caller keeps open around every `watch`. None creates an
-                HttpxTransport for the duration of each `watch` context. The `tls` of a client does not apply to
-                the address server: one whose certificate a private CA signed needs
-                `http=HttpxTransport(tls=TLS(ca=...))`.
+            http: The transport for the polls. You must keep it open around every `watch`. None creates an
+                HttpxTransport for each `watch`. The `tls` of a client does not apply to the address server. If its
+                certificate was signed by a private CA, pass `http=HttpxTransport(tls=TLS(ca=...))`.
 
         Raises:
             ValueError: `refresh` or `timeout` is not positive.
@@ -62,8 +61,8 @@ class AddressServer:
     async def watch(self) -> AsyncGenerator[AsyncIterator[Sequence[Address]]]:
         """Fetch the list, then poll for changes while the context is open.
 
-        The iterator yields the first list, then a list only when its servers differ from the last one. A failed
-        poll keeps the old list and logs a warning. A slow reader gets the latest list only.
+        The iterator yields the first list, then a new list each time the set of servers changes. A slow reader gets
+        only the latest list. If a poll fails, the old list stays in use and a warning is logged.
 
         Raises:
             UnavailableError: The first fetch failed or returned no server.

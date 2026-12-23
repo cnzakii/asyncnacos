@@ -11,13 +11,13 @@ __all__ = ["StaticServers"]
 
 
 class StaticServers:
-    """A server list that never changes."""
+    """A fixed list of servers."""
 
     def __init__(self, addresses: Sequence[str | Address]) -> None:
-        """Parse and deduplicate the addresses, keeping their order.
+        """Parse the addresses. Duplicates are removed and the order is kept.
 
         Args:
-            addresses: Servers as `host[:port]` strings, whose default port is 8848, or as Address values.
+            addresses: The servers, as `host[:port]` strings (the default port is 8848) or Address values.
 
         Raises:
             ValueError: The sequence is empty or a string is not an address.
@@ -30,7 +30,7 @@ class StaticServers:
 
     @asynccontextmanager
     async def watch(self) -> AsyncGenerator[AsyncIterator[Sequence[Address]]]:
-        """Yield an iterator that gives the list once and then waits until the context exits."""
+        """Yield an iterator that returns the list once, then waits until the context exits."""
         async with aclosing(_once(self._addresses)) as servers:
             yield servers
 

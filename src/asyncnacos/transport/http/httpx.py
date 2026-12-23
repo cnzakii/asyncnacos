@@ -21,23 +21,23 @@ _logger = logging.getLogger(__name__)
 
 
 class HttpxTransport:
-    """An HttpTransport that sends through an httpx client, used as an async context manager.
+    """An HttpTransport that uses httpx. Use it in an `async with` block.
 
-    Entering creates the httpx client unless one was given; exiting closes only a client it created.
+    Entering creates an httpx client unless you passed one. Leaving closes the client that was created, never one
+    you passed.
 
-    httpcore, which httpx sends through, logs the headers of each answer at debug level, among them the access
-    token that a Nacos login returns in its `Authorization` header. To see the debug log of the client, enable
-    debug on the `asyncnacos` logger, not on `httpcore`, `httpx` or the root logger.
+    Do not enable debug logging on `httpcore`, `httpx` or the root logger. At debug level, httpcore logs the
+    response headers, and the response to a Nacos login has the access token in its `Authorization` header. For
+    debug logs, use the `asyncnacos` logger.
     """
 
     def __init__(self, client: httpx.AsyncClient | None = None, *, tls: TLS | None = None) -> None:
         """Choose the httpx client.
 
         Args:
-            client: The client to send through, which the caller configures and closes, such as one with a proxy.
-                None creates one on entering, configured by `tls`, which ignores the proxy environment variables
-                such as `HTTP_PROXY`.
-            tls: The TLS settings of the client to create, or None for the defaults of httpx.
+            client: The httpx client to use, such as one with a proxy. You configure and close it. None creates one
+                on entering, which uses `tls` and ignores the proxy environment variables such as `HTTP_PROXY`.
+            tls: The TLS settings of the created client, or None for the defaults of httpx.
 
         Raises:
             ValueError: Both `client` and `tls` are given.
@@ -81,7 +81,7 @@ class HttpxTransport:
 
         Raises:
             UnavailableError: The server could not be reached or did not answer in time.
-            RuntimeError: The transport was not entered and was given no client.
+            RuntimeError: No httpx client was passed, and the transport is used outside its `async with` block.
         """
         if self._client is None:
             raise RuntimeError("HttpxTransport sends only inside its async with block")

@@ -1,4 +1,4 @@
-"""Reconciler, the one engine that makes the server hold what the client declares, with the one failure policy."""
+"""Reconciler, which alone makes the server hold what the client declares, with the one failure policy."""
 
 import logging
 import math
@@ -99,33 +99,35 @@ class _Key(Generic[V]):
 class Reconciler(Generic[K, V]):
     """Makes each session of a connection hold what the client wants for a set of keys, key by key.
 
-    The client declares what it wants in `wanted`, a mapping from each key to its value, and calls `mark(key)`
-    whenever a key may differ from the server: its wanted value changed, or a push says that the server changed
-    it. The reconciler alone sends the requests, through `sync`, with the wanted value of the key at that time,
-    or None once it is no longer wanted. Each key has one request on its way at most, so its changes reach the
-    server in the order they were made, and a key never waits for another, beyond the few dozen requests that a
-    reconciler keeps on their way at once. A caller that needs the outcome of its change marks the key, then
-    awaits `settled(key)`.
+    The client declares what it wants in `wanted`, a mapping from each key to its value. It calls `mark(key)`
+    whenever a key may differ from the server: its wanted value changed, or a push says that the server changed it.
+    Only the reconciler sends the requests, through `sync`, with the value wanted at that time, or None for a key
+    that is no longer wanted.
+
+    Each key has at most one request on its way, so its changes reach the server in the order they were made. A key
+    never waits for another, except that a reconciler keeps only a few dozen requests on their way at once. A caller
+    that needs the outcome of its change marks the key, then awaits `settled(key)`.
 
     While a session is served, a key is synced:
 
     - at the start of the session, because a new connection holds nothing, and at once when it is marked;
     - with `refresh`, `interval` seconds after each sync, for as long as it is wanted;
-    - after a failure, as the outcome of the request says, which is the one failure policy of the client:
+    - after a failure, as the exception says. This is the one failure policy of the client:
 
-      - UnavailableError, raised as itself or as UnansweredError, says that no server answered, which is no fault
-        of the key: the key is retried with a backoff of its own for as long as it takes, and the failure is
-        logged without the key, and its recovery once every key it failed for was answered or forgotten. After
-        UnansweredError the request may still reach the server, even after those that followed it, so the key is
-        synced once more `RESYNC` seconds later.
-      - Any other exception says that the server refused the key, which may be an error that passes: the key
-        is retried with its backoff for `RESYNC` seconds at most, and synced once more at their end if a retry
-        succeeded. After them it is given up with one warning: a released key is forgotten, and a wanted one
+      - UnavailableError, raised as itself or as UnansweredError: no server answered, which is no fault of the key.
+        The key is retried with a backoff of its own, without end. The failure is logged without the key, and its
+        recovery once every key it failed for was answered or forgotten. After UnansweredError the request may still
+        reach the server, even after later ones, so the key is synced once more `RESYNC` seconds later.
+      - Any other exception: the server refused the key, which may be an error that passes. The key is retried with
+        its backoff for at most `RESYNC` seconds. If a retry succeeds, the key is synced once more at the end of
+        that time. If none does, the key is given up with one warning: a released key is forgotten, and a wanted one
         is tried again only every `RESYNC` seconds.
 
-    A key that is no longer wanted is forgotten once it was released with no sync left to make, when the time
-    given to `mark` as `until` has passed, and when the session ends, since the server drops what a closed
-    connection held. `serve` never fails.
+    A key that is no longer wanted is forgotten in one of three cases: it was released and no sync is left to make,
+    the `until` time given to `mark` has passed, or the session ended, since the server drops what a closed
+    connection held.
+
+    `serve` never fails.
     """
 
     def __init__(
@@ -195,19 +197,19 @@ class Reconciler(Generic[K, V]):
     async def settled(self, key: K, timeout: float | None = None, *, patient: bool = False) -> None:
         """Return once the server answered a sync of `key` that started after its last mark.
 
-        A caller that changed what is wanted of a key marks it, then awaits the outcome of its change here. A key
-        that awaits no sync is settled at once, as is one that the reconciler forgets meanwhile, of which the
-        server holds nothing.
+        A caller that changed what it wants of a key marks the key, then awaits the outcome here. This returns at
+        once if the key awaits no sync. It also returns if the reconciler forgets the key meanwhile, since the
+        server then holds nothing of it.
 
         Args:
             key: The key.
             timeout: The most seconds to wait, or None to wait for as long as it takes.
-            patient: Whether to wait through the refusals of the server, for the retries of the reconciler,
-                until one succeeds or the reconciler forgets the key. Nothing is raised then without `timeout`.
+            patient: Whether to wait through refusals of the server, while the reconciler retries, until a sync
+                succeeds or the key is forgotten. Only `timeout` can then raise.
 
         Raises:
-            UnavailableError: No server answered within `timeout`: as UnansweredError when a request for the key
-                may still reach a server, else as itself. The reconciler goes on trying.
+            UnavailableError: No server answered within `timeout`: as UnansweredError when a request for the key may
+                still reach a server, else as itself. The reconciler goes on trying.
             Exception: Whatever the server refused the sync with, which the reconciler retries by its policy.
         """
         state = self._keys.get(key)

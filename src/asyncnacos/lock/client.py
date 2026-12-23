@@ -76,31 +76,35 @@ class _AcquisitionState(enum.Enum):
 class Acquisition:
     """One acquisition of a lock, from its first request until the lock is granted, refused or given up.
 
-    Its state says what the server may hold for its owner; the answers to its requests alone change it:
+    The state says what the server may hold for the owner:
 
-    - JOINING sends a plain acquisition. Granted, it is GRANTED; queued at the head, it is HEAD; queued behind
-      others, it is WAITING; refused, it is REFUSED, or WAITING when it waits, which no Nacos 3.3 server refuses.
-    - HEAD sends the retry of the head of the queue, which alone takes a free lock while others wait. Granted, it is
-      GRANTED; still at the head of a held lock, it is WAITING; refused, as the server dropped the owner from the
-      queue, it is JOINING again.
-    - WAITING waits for a notification of the server, which makes it HEAD, or for the poll, after which it sends a
-      plain acquisition as JOINING does, which keeps its place and its wait time.
-    - Every request makes it ASKED until its outcome, which is that of `Rpc.request`. An answer moves it as above.
-      UnansweredError leaves it ASKED: what the server did is unknown, so the owner is given up, and the
-      acquisition goes on as JOINING with a new owner, since the server would queue an owner that already holds
-      the lock behind itself. The new owner asks only once the server did what undoes the old one, or keeps
-      nothing of it anyway, so an acquisition never has more on its way than its request, or the two that undo
-      one owner. UnavailableError raised as itself and a refused permission changed nothing: the state is the one
-      before; the first waits for the next session, the other reaches the caller. So does an answer without a
-      lock result, which no Nacos 3.3 server sends. Any other error leaves it ASKED and reaches the caller.
-    - A session other than the one that the owner asked on makes it JOINING: the server dropped the queue of a
-      session that ended.
+    - JOINING sends a plain acquisition. The answer leads to GRANTED, to HEAD if the owner is first in the queue, to
+      WAITING if it is behind others, or to REFUSED. An acquisition that waits goes to WAITING instead of REFUSED,
+      but no Nacos 3.3 server refuses one.
+    - HEAD asks again as the head of the queue. Only this request can take a free lock while others wait. The answer
+      leads to GRANTED, to WAITING if the lock is still held, or to JOINING if the server dropped the owner from the
+      queue.
+    - WAITING waits for a notification of the server, which leads to HEAD. If none comes within the poll, it sends a
+      plain acquisition as JOINING does. The owner keeps its place and its wait time.
+    - ASKED is the state of every request until its outcome is known.
 
-    Whenever an owner ends without a lease, by an unknown outcome, an error, a cancellation or the timeout, its
-    session undoes in the background what the state says the server may hold, see `Holdings.undo`: ASKED the lock
-    and the place in the queue, WAITING and HEAD the place, JOINING and REFUSED nothing. A request that the server
-    applies only after the release or the cancellation meant to undo it is not undone: the lock then stays granted
-    to nobody until its TTL runs out, or the place stays taken until its wait time does.
+    A request that fails changes the state by its outcome, which is that of `Rpc.request`:
+
+    - UnansweredError: the state stays ASKED, because the server may have done anything. The owner is given up and a
+      new one starts at JOINING, since the server would queue an owner that already holds the lock behind itself.
+      The new owner asks only once the old one is undone, or once the server keeps nothing of it anyway. So an
+      acquisition never has more on its way than its request, or the two that undo one owner.
+    - UnavailableError raised as itself: the server did nothing. The acquisition starts again on the next session.
+    - AuthError, or UnsupportedError for an answer without a lock result, which no Nacos 3.3 server sends: the
+      server did nothing. The state goes back to the one before, and the error reaches the caller.
+    - Any other error: the state stays ASKED, and the error reaches the caller.
+
+    A new session leads to JOINING, because the server drops the queue of a session that ended.
+
+    When an owner ends without a lease, its session undoes in the background what the server may hold for it; see
+    `Holdings.undo`. That is the lock and the place in the queue for ASKED, the place for WAITING and HEAD, and
+    nothing for JOINING and REFUSED. A request that the server applies only after its undo is not undone. The lock
+    then stays granted to nobody until its TTL runs out, or the place stays taken until its wait time runs out.
     """
 
     def __init__(self, locks: "Locks", key: str, ttl: float, *, wait: bool, until: float = math.inf) -> None:
@@ -132,12 +136,11 @@ class Acquisition:
         """Acquire the lock and return its lease, or None when an acquisition that does not wait is refused.
 
         Raises:
-            UnavailableError: No session was ready within the timeout of the client, or, without a wait, the
-                acquisition did not end within it: then UnansweredError if a request got no answer.
+            UnavailableError: No session was ready within the timeout of the client. Without a wait, also when the
+                acquisition did not end within that timeout: as UnansweredError if a request got no answer.
             AuthError: The server refused the permission.
-            UnsupportedError: The server has not the locks of Nacos 3.3.
-            ServerError: The server answered with another failure, after which the session undoes what the server
-                may have done before.
+            UnsupportedError: The server does not have the locks of Nacos 3.3.
+            ServerError: The server answered with another failure. The session undoes what the server may have done.
         """
         locks = self._locks
         failure: UnavailableError | None = None
@@ -249,16 +252,18 @@ class Acquisition:
 
 
 class Locks:
-    """The locks of a client: acquiring them, renewing them while they are held, and releasing them.
+    """The locks of a client: it acquires them, renews them while they are held, and releases them.
 
-    A lock belongs to the session that acquired it, see `Holdings`, which every operation on it is sent on: when
-    the session ends, the server frees the lock and the lease is lost at once. Each acquisition has an owner of its
-    own, so a lock is not reentrant; see `Acquisition` for how it waits in the queue of the server, and what it
-    undoes when it ends without the lock. Every lease, of a block or not, is renewed by a task of `Locks` until
-    it is released or lost, so the cancellation of a caller stops no renewal while its block still runs. Leaving
-    `Locks` ends every lease and makes every acquisition still running raise UnavailableError at once; the server
-    frees the rest when the connection closes. What an acquisition or a lease may have left on the server, a
-    Reconciler takes back, served on each session; see `Holdings.undo`.
+    A lock belongs to the session that acquired it, and every operation on it is sent on that session; see
+    `Holdings`. When the session ends, the server frees the lock and the lease is lost at once. Each acquisition has
+    its own owner, so a lock is not reentrant; see `Acquisition` for how it waits.
+
+    A task of `Locks` renews every lease until it is released or lost. So cancelling a caller does not stop the
+    renewal while its block still runs.
+
+    Leaving `Locks` ends every lease, and every running acquisition raises UnavailableError at once. The server
+    frees the rest when the connection closes. While a session lasts, a Reconciler takes back what an acquisition or
+    a lease may have left on the server; see `Holdings.undo`.
     """
 
     # The leases, each with whether to renew it, on their way to the task that keeps them.
@@ -413,33 +418,29 @@ class _Open(msgspec.Struct, frozen=True):
 
 
 class LockClient:
-    """A client of the Nacos lock service, open while its `async with` block runs.
+    """A client for the distributed locks of Nacos. Needs Nacos 3.3.
 
-    Locks need Nacos 3.3 or later. The server names locks by their key alone, across namespaces, and the client
-    keeps no local copy of them, so it takes no `namespace` and no `storage`. The locks are of the non-reentrant
-    type of Nacos 3.3, as those of `getNonReentrantLock` in the Java client, so the two exclude each other; the
-    reentrant locks of the Java client and its older `LockService` locks are of other types.
+    `lock` holds a lock for one block. `acquire` and `try_acquire` return a `Lease` that you release yourself.
 
-    `lock` holds a lock for one block and cancels the block if the lock is lost. `acquire` returns a `Lease` that
-    the client renews in the background until `Lease.release`, for when holding the lock does not fit one block;
-    `try_acquire` does the same without waiting.
+    A key names the same lock in every namespace. `getNonReentrantLock` of the Java client uses the same locks; its
+    other locks are separate.
 
-    The server frees the locks of a connection when it closes, so a lease lasts only as long as the connection
-    that acquired it. A waiting acquisition joins the queue again on the next connection. Leaving the client
-    loses every lease, which cancels the blocks still holding one, and makes every waiting acquisition raise
-    UnavailableError at once. Background failures are logged and retried, never raised into the block. Calling a
-    method outside the block raises RuntimeError.
+    The client works only inside its `async with` block; outside it, methods raise RuntimeError. You can enter it
+    again after the block has ended. The client reconnects by itself, but a lost connection loses its locks. Closing
+    the client loses them too, and waiting calls raise UnavailableError.
+
+    Calling Nacos or entering a block can raise UnavailableError, UnansweredError, AuthError or ServerError; see
+    `asyncnacos.exceptions`.
     """
 
     def __init__(self, **kwargs: Unpack[ConnectionArgs]) -> None:
-        """Validate the arguments; nothing connects until the client is entered.
+        """Check the arguments. The client connects when its block starts.
 
         Args:
-            **kwargs: The arguments every client takes; see `ConnectionArgs`.
+            **kwargs: See `ConnectionArgs`. There is no `namespace` or `storage`.
 
         Raises:
-            ValueError: An argument is missing, unknown, of the wrong type or out of range; `namespace` and
-                `storage`, which the other clients take, are unknown here.
+            ValueError: An argument is missing, unknown or invalid.
         """
         self._settings = Settings.from_connection_args(**kwargs)
         self._entry = SingleEntry("LockClient")
@@ -447,13 +448,10 @@ class LockClient:
         self._stack = AsyncExitStack()
 
     async def __aenter__(self) -> Self:
-        """Connect and start the background work.
+        """Connect to a server, within the timeout.
 
         Raises:
-            UnavailableError: No server was ready within the timeout.
-            AuthError: The server refused the credentials.
-            ServerError: The login failed otherwise.
-            RuntimeError: The client is open already.
+            RuntimeError: The client is already open.
         """
         settings = self._settings
         async with AsyncExitStack() as stack:
@@ -473,110 +471,69 @@ class LockClient:
     def lock(
         self, key: str, *, ttl: float = 30.0, renew: bool = True, timeout: float | None = None
     ) -> AbstractAsyncContextManager[Lease]:
-        """Hold a lock while the context is open, waiting while another owner holds it, for at most `timeout`.
+        """Hold a lock while the `async with` block runs.
 
-        The client waits in the queue of the server, which notifies it when the lock is free, and asks again every
-        5 seconds in case a notification is lost. `timeout` limits the wait, never the block; to not wait at all,
-        use `try_acquire`. A lock is not reentrant: a second `lock` of a key that the client holds waits for the
-        first to end.
+        Entering waits until the lock is free. Locks are not reentrant, so this also waits for a lock that you hold
+        yourself.
 
-        While the block runs, the client renews the lease unless `renew` is false. If the lease is lost, as when
-        the connection that acquired it closes, the body is cancelled at its next `await` and the block raises
-        LockLostError; see `Lease` for the limits of a lock with a TTL. Leaving the block normally releases the
-        lock, in the background if no server answers within the timeout. Leaving it by an exception or a
-        cancellation releases it in the background at once.
+        The client renews the lock while the block runs. If the lock is lost, for example with the connection, your
+        code is cancelled at its next `await` and the block raises LockLostError. Another owner may hold the lock by
+        then, and Nacos gives no fencing token to stop a late write; see `Lease`.
 
-        A request that gets no answer may have been granted all the same. The client then has the server release
-        the lock and the place in the queue, in the background, and asks again as a new owner once the server has
-        done both or would have dropped them anyway. It undoes the request the same way when the wait ends by
-        `timeout`, a cancellation or an error. A request that reaches the server only after that release keeps
-        the lock from every owner until `ttl` runs out.
-
-        Needs Nacos 3.3 or later. On Nacos 2 it raises UnsupportedError before sending anything. Nacos 3.0 to 3.2
-        lack the lock type and refuse it with ServerError, granting nothing.
+        The lock is released when the block ends, also by an exception or a cancellation. If the wait times out or
+        is cancelled, the client gives up its place. In rare cases a late request still takes the lock, which then
+        stays taken until `ttl` runs out.
 
         Args:
-            key: The name of the lock, not empty.
-            ttl: Seconds that the server keeps the lock after the acquisition and after each renewal, which is how
-                long a holder that stopped renewing keeps others waiting; at most 1800. Keep it within the
-                `nacos.lock.max_expire_time` of the server, 1800 unless configured: the server lowers a longer
-                `ttl` without saying so, and two owners can hold the lock at once if that limit is below the
-                time between two renewals, a third of `ttl` and at most 10 seconds.
-            renew: Whether to renew the lease while the block runs. When false, the lease is lost once `ttl`
-                passes after the acquisition.
-            timeout: The most seconds to wait for the lock, or None (the default) to wait for as long as it takes.
+            key: The name of the lock; not empty.
+            ttl: Seconds that the server keeps the lock without a renewal, from 0.001 to 1800. The server silently
+                shortens it to its `nacos.lock.max_expire_time` (default 1800). If the lock then expires between two
+                renewals (a third of `ttl`, at most 10 seconds), two owners can hold it at once.
+            renew: If false, the lock is lost `ttl` seconds after the acquisition.
+            timeout: The most seconds to wait for the lock, not for the block. None waits without a limit.
 
         Raises:
-            ValueError: `key`, `ttl`, `renew` or `timeout` is invalid, on calling.
-            TimeoutError: On entering, the lock was not acquired within `timeout`; the client leaves the queue of
-                the server in the background.
-            UnsupportedError: On entering, the server has no locks, as Nacos 2.
-            UnavailableError: On entering, no server was connected within the timeout of the client, or the
-                client closed while the acquisition waited.
-            AuthError: On entering, the server refused the permission.
-            ServerError: On entering, the server answered with another failure. It is not retried, and the client
-                undoes in the background what the server may have done.
-            LockLostError: On leaving, the lease was lost while the block ran; the message gives the reason. An
-                exception of the body, or a cancellation from outside, propagates instead.
+            ValueError: An argument is invalid.
+            TimeoutError: The lock was not acquired within `timeout`.
+            LockLostError: The lock was lost during the block. An exception from your code is raised instead.
+            UnsupportedError: The server is Nacos 2. Nacos 3.0 to 3.2 raise ServerError.
         """
         args = msgspec.convert({"key": key, "ttl": ttl, "renew": renew, "timeout": timeout}, _LockArgs)
         return self._opened.locks.lock(args.key, args.ttl, renew=args.renew, timeout=args.timeout)
 
     async def acquire(self, key: str, *, ttl: float = 30.0, renew: bool = True, timeout: float | None = None) -> Lease:
-        """Return a lease of a lock, waiting while another owner holds it, for at most `timeout`.
+        """Wait for a lock and return its lease, which you release yourself.
 
-        It waits as `lock` does, for a lock whose holding does not fit one `async with` block. The client renews
-        the lease in the background, unless `renew` is false, until `Lease.release`, until it is lost, or until
-        the client closes. Losing it cancels nothing: the loss is logged, `Lease.held` turns false and
-        `Lease.release` raises LockLostError. Check `held` before each side effect that needs the lock, and
-        release the lease in a `finally`; see `Lease` for the limits of a lock with a TTL. Needs Nacos 3.3 or
-        later; see `lock`.
+        The client renews the lease until you release it; do that in a `finally`. Losing it does not cancel your
+        code: check `Lease.held` before each step that needs the lock.
 
         Args:
-            key: The name of the lock, not empty.
-            ttl: Seconds that the server keeps the lock after the acquisition and after each renewal; see `lock`.
-            renew: Whether to renew the lease until it is released. When false, the lease is lost once `ttl`
-                passes after the acquisition.
-            timeout: The most seconds to wait for the lock, or None (the default) to wait for as long as it takes.
-
-        Returns:
-            The lease, held until it is released or lost.
+            key: See `lock`.
+            ttl: See `lock`.
+            renew: See `lock`.
+            timeout: See `lock`.
 
         Raises:
-            ValueError: `key`, `ttl`, `renew` or `timeout` is invalid.
-            TimeoutError: The lock was not acquired within `timeout`; the client leaves the queue of the server
-                in the background.
-            UnsupportedError: The server has no locks, as Nacos 2.
-            UnavailableError: No server was connected within the timeout of the client, or the client closed while
-                the acquisition waited.
-            AuthError: The server refused the permission.
-            ServerError: The server answered with another failure; see `lock`.
+            ValueError: An argument is invalid.
+            TimeoutError: The lock was not acquired within `timeout`.
+            UnsupportedError: The server is Nacos 2; see `lock`.
         """
         args = msgspec.convert({"key": key, "ttl": ttl, "renew": renew, "timeout": timeout}, _LockArgs)
         return await self._opened.locks.acquire(args.key, args.ttl, renew=args.renew, timeout=args.timeout)
 
     async def try_acquire(self, key: str, *, ttl: float = 30.0, renew: bool = True) -> Lease | None:
-        """Return a lease of a lock if it is free now, else None, without waiting.
+        """Acquire a lock if it is free now, or return None.
 
-        The lock is not free while another owner holds it or others wait for it in the queue of the server. The
-        lease behaves as one that `acquire` returns. A request without an answer is undone and asked again as in
-        `lock`, all within the timeout of the client. Needs Nacos 3.3 or later; see `lock`.
+        A lock that others wait for is not free. The lease works as in `acquire`.
 
         Args:
-            key: The name of the lock, not empty.
-            ttl: Seconds that the server keeps the lock after the acquisition and after each renewal; see `lock`.
-            renew: Whether to renew the lease until it is released; see `acquire`.
-
-        Returns:
-            The lease, held until it is released or lost, or None when the lock is not free.
+            key: See `lock`.
+            ttl: See `lock`.
+            renew: See `lock`.
 
         Raises:
-            ValueError: `key`, `ttl` or `renew` is invalid.
-            UnsupportedError: The server has no locks, as Nacos 2.
-            UnavailableError: No server answered within the timeout of the client, counted from the call, or the
-                client closed meanwhile; as UnansweredError when a request got no answer.
-            AuthError: The server refused the permission.
-            ServerError: The server answered with another failure; see `lock`.
+            ValueError: An argument is invalid.
+            UnsupportedError: The server is Nacos 2; see `lock`.
         """
         args = msgspec.convert({"key": key, "ttl": ttl, "renew": renew}, _LockArgs)
         return await self._opened.locks.try_acquire(args.key, args.ttl, renew=args.renew)

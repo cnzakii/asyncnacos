@@ -170,12 +170,14 @@ class Dialect(Protocol[K, E_co]):
 class FuzzyWatches(Generic[K, E]):
     """The fuzzy watches of one service of a client.
 
-    Watches of one pattern share one watch on the server, which the first of them starts and the last ends, and
-    which is watched again on each new session and every `RESYNC` seconds; see Reconciler. The server sends the
-    keys that match, then each key that starts or stops matching; the keys it sent are sent back when watching
-    again, so that it reports only the difference. A session whose server cannot keep the watches ends them with
-    UnsupportedError, and one whose server refuses a watch for too many patterns or keys ends it with that
-    ServerError; a watch of the pattern that starts afterwards watches afresh, whatever became of the ended ones.
+    Watches of one pattern share one watch on the server, which the first of them starts and the last ends. It is
+    sent again on each new session and every `RESYNC` seconds; see Reconciler. The server sends the keys that match,
+    then each key that starts or stops matching. Watching again sends back the keys received so far, so that the
+    server reports only the difference.
+
+    If the server of a session does not support fuzzy watches, every watch ends with UnsupportedError. If it refuses
+    a watch for too many patterns or keys, that watch ends with the ServerError. A later watch of the pattern starts
+    afresh.
     """
 
     def __init__(

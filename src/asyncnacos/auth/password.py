@@ -111,6 +111,7 @@ class _Login:
         return result
 
     async def _post(self, server: Address) -> HttpResponse:
+        # A server without the 3.x login path is asked on the 1.x/2.x one; the path it answers is asked first next time.
         remembered = self._paths.get(server, _LOGIN_V3)
         for path in (remembered, _LOGIN_V1 if remembered == _LOGIN_V3 else _LOGIN_V3):
             response = await self._http.send(
@@ -127,24 +128,24 @@ class _Login:
 
 
 class PasswordAuth:
-    """Logs in with a username and password and sends the access token it gets back.
+    """Logs in with a username and password, and sends the access token it gets back.
 
-    The token is renewed before it expires, at a random point between 80% and 90% of the lifetime the server gave
-    it, so that many clients do not log in together; a token without a lifetime is renewed only when refused. A
-    server that refuses the token, as after a restart with a new token key, makes the client log in again at once,
-    at most once per `min_relogin` seconds, which bounds the logins while a server refuses every token, such as
-    for a missing permission. A server that lacks the 3.x login path is asked on the 1.x/2.x path, which is then
-    remembered for that server.
+    The token is renewed in the background before it expires. If the server gives it no lifetime, it is renewed only
+    when a server refuses it.
+
+    When a server refuses the token, for example after a restart with a new token key, the client logs in again at
+    once. It does so at most once per `min_relogin` seconds, because a new login does not always help, such as when
+    the user lacks a permission.
     """
 
     def __init__(self, username: str, password: str, *, min_relogin: float = 5.0) -> None:
-        """Store the credentials; nothing is sent until `login` is entered.
+        """Store the credentials. Nothing is sent until `login` is entered.
 
         Args:
             username: The Nacos user name.
             password: The password of the user.
-            min_relogin: The shortest time in seconds from one login attempt to one that a refused request
-                triggers.
+            min_relogin: The minimum number of seconds between a login attempt and the next one that a refused
+                request triggers.
 
         Raises:
             ValueError: `min_relogin` is negative.
@@ -158,7 +159,7 @@ class PasswordAuth:
 
     @property
     def username(self) -> str:
-        """The Nacos user name; the password is not exposed."""
+        """The Nacos user name. The password is not exposed."""
         return self._username
 
     @asynccontextmanager
@@ -174,7 +175,7 @@ class PasswordAuth:
     ) -> AsyncGenerator[Signer]:
         """Log in, then renew the token in the background until the context exits; see `AuthProvider.login`.
 
-        A failed renewal keeps the old token and is retried with the backoff.
+        If a renewal fails, the old token stays in use and the renewal is retried with the backoff.
         """
         login = _Login(self._username, self._password, http, scheme=scheme, context_path=context_path, timeout=timeout)
         result = await login.token(servers())
@@ -215,4 +216,5 @@ def _refresh_delay(ttl: int | None) -> float:
     if ttl is None or ttl <= 0:
         return math.inf
 
+    # At a random point, so that many clients do not log in together.
     return ttl * random.uniform(0.8, 0.9)

@@ -14,13 +14,14 @@ Module = Literal["config", "naming", "lock", "ai"]
 
 
 class Resource(msgspec.Struct, frozen=True, kw_only=True):
-    """What a request acts on, for signers that sign or authorize per resource.
+    """What a request acts on. A signer uses it to sign or authorize the request.
 
     Attributes:
-        module: The service the request belongs to.
-        namespace: The namespace, empty for the public one.
-        group: The group, empty when the request names none.
-        name: The data id, service name, lock key or MCP server name, empty when the request names none.
+        module: The service that the request belongs to.
+        namespace: The namespace id. Empty means the public namespace.
+        group: The group, or empty if the request names none.
+        name: The data id, service name, lock key, MCP server name or prompt key, or empty if the request names
+            none.
     """
 
     module: Module

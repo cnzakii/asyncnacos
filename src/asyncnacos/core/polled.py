@@ -1,4 +1,4 @@
-"""Polled, the values that a client follows by reading them again, of what the server pushes nothing of."""
+"""Polled, which follows values that the server does not push by reading them at an interval."""
 
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Hashable
 from contextlib import asynccontextmanager
@@ -18,14 +18,15 @@ V = TypeVar("V")
 
 
 class Polled(Generic[K, V]):
-    """The followed values of a client that the server pushes nothing of.
+    """Follows values that the server does not push.
 
-    Each followed key is read every `interval` seconds, and on each new session; see Reconciler, which also
-    retries the reads that fail. Subscriptions of one key share those reads, which the first of them starts and
-    the last ends; the server holds nothing for them, so ending sends nothing. Each value that differs from the
-    one held is published to the subscriptions, None for a key that does not exist. A read that raises
-    UnsupportedError, which no retry can help, ends the subscriptions of its key with that error; a subscription
-    that starts afterwards starts afresh.
+    Each followed key is read every `interval` seconds and on each new session; see Reconciler, which also retries
+    failed reads. Subscriptions of one key share these reads: the first one starts them and the last one ends them.
+    The server holds nothing for a subscription, so ending one sends nothing.
+
+    A value that differs from the last one is published to the subscriptions. The value is None for a key that does
+    not exist. No retry can help a read that raises UnsupportedError, so that error ends the subscriptions of its
+    key. A later subscription starts afresh.
     """
 
     def __init__(

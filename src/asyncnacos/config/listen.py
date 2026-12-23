@@ -99,18 +99,18 @@ async def query(
 class Watches:
     """The watched configurations of a client.
 
-    Watches of one key share one entry, which every session reads and listens to; see Reconciler. A key is read
-    on its own, then listened to with the MD5 that was read, so that a key that cannot be read or listened to
-    holds back no other; the first watch of a key waits for both.
+    Watches of one key share one entry, which is read and listened to on every session; see Reconciler. A key is
+    first read on its own, then listened to with the MD5 that was read. So a key that fails does not hold back the
+    others. The first watch of a key waits for both.
 
-    A change push, each new session and every `RESYNC` seconds have the key compared with the server: the keys
-    that are due together are listened to in batches of at most 3000, each with the MD5 that the client holds,
-    and those that the server says changed are read again. A batch that the server refuses is split down to the
-    key it refuses.
+    A key is compared with the server after a change push, on each new session and every `RESYNC` seconds. The keys
+    that are due together are listened to in batches of at most 3000, each with the MD5 that the client holds. Those
+    that the server reports as changed are read again. If the server refuses a batch, the batch is split until only
+    the refused key is left.
 
-    The failover data of every watched key is read every `failover_interval` seconds, whether a server is
-    connected or not, and wins over the server while it exists. Once it is deleted, the watches go back to the
-    server value, or keep the failover value until the server has sent one.
+    The failover data of every watched key is read every `failover_interval` seconds, whether a server is connected
+    or not. It wins over the server while it exists. Once it is deleted, the watches go back to the server value, or
+    keep the failover value until the server has sent one.
     """
 
     def __init__(

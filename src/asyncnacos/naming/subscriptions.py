@@ -41,10 +41,10 @@ def local_key(namespace: str, key: ServiceKey) -> StorageKey:
 
 
 def failover_info(key: StorageKey, data: bytes) -> ServiceInfo | None:
-    """Return the service that failover data holds, a JSON array of instances, or None when it holds none.
+    """Return the service that failover data describes, or None if the data is invalid.
 
-    Each instance needs `ip` and `port`; the other fields of ServiceInstance are optional, and the service and
-    group come from the key.
+    The data is a JSON array of instances. Each instance needs `ip` and `port`; the other fields of ServiceInstance
+    are optional. The service and group come from the key.
     """
     try:
         instances = msgspec.json.decode(data, type=tuple[ServiceInstance, ...])
@@ -90,9 +90,10 @@ def service_info(key: ServiceKey, info: wire.ServiceInfo | None) -> ServiceInfo:
 def select(
     info: ServiceInfo, clusters: Sequence[str], *, where: InstancePredicate | None = None, healthy_only: bool = False
 ) -> ServiceInfo:
-    """Return `info` with only the instances of `clusters`, all when empty, that `where` and the health keep.
+    """Return `info` with only the instances of `clusters` for which `where` returns True.
 
-    With `healthy_only`, only the healthy, enabled instances of a positive weight are kept.
+    Empty `clusters` and a `where` of None keep all. `healthy_only` keeps only the healthy, enabled instances with a
+    positive weight.
     """
     instances = tuple(
         instance
@@ -201,16 +202,18 @@ def _unstamped(info: ServiceInfo) -> ServiceInfo:
 class Subscriptions:
     """The followed services of a client.
 
-    Subscriptions of one service share one subscription on the server, whatever clusters they select, which the
-    first of them makes and the last ends, and which is made again on each new session and every `RESYNC`
-    seconds, one service at a time, so that one the server refuses keeps no other from it; see Reconciler. A
-    server that still holds the subscription only answers with the value again. The value comes from the
-    subscription response and the pushes of the server; a value that the server stamped older than the one held
-    is dropped, except the first value of each session, since two servers may not agree on the time. The
-    failover data of every followed service is read again every `failover_interval` seconds and wins over the
-    server while it exists; once it is deleted, the subscriptions go back to the server value, or keep the
-    failover value until the server has sent one. When the server cannot be reached on subscribing, the snapshot
-    stands in until it can.
+    Subscriptions of one service share one subscription on the server, whatever clusters they select. The first of
+    them makes it and the last ends it. It is made again on each new session and every `RESYNC` seconds; a server
+    that still holds it only answers with the value again. Each service has its own request, so one that the server
+    refuses does not hold back the others; see Reconciler.
+
+    The value comes from the answer to the subscription and from the pushes of the server. A value with an older
+    server time than the one held is dropped. The first value of each session is always taken, because the clocks of
+    two servers may differ.
+
+    The failover data of every followed service is read every `failover_interval` seconds and wins over the server
+    while it exists. Once it is deleted, the subscriptions go back to the server value, or keep the failover value
+    until the server has sent one. If no server can be reached on subscribing, the snapshot is used until one can.
     """
 
     def __init__(

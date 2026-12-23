@@ -30,14 +30,14 @@ class ServerKey(msgspec.Struct, frozen=True, kw_only=True, order=True):
 
 
 class McpEndpoint(msgspec.Struct, frozen=True, kw_only=True):
-    """One address that an MCP server is reached at.
+    """An address where an MCP server can be reached.
 
     Attributes:
-        scheme: `http` or `https`: what Nacos says, else `https` for the ports 443 and 8443 and `http` otherwise.
-        host: The host, an IP address or a name.
+        scheme: `http` or `https`; derived from the port if Nacos does not say.
+        host: An IP address or a name.
         port: The port.
-        path: The path of the MCP endpoint, such as `/mcp`.
-        headers: Descriptions of the headers that a client sends, as Nacos returns them: not their values.
+        path: The path, such as `/mcp`.
+        headers: Descriptions of the headers that a client sends, without their values.
     """
 
     scheme: str
@@ -61,15 +61,13 @@ class McpServerInfo(msgspec.Struct, frozen=True, kw_only=True):
         name: The name.
         version: The version.
         description: What the server is for.
-        transport: The MCP transport that clients connect with: `streamable-http` or `sse`, or what Nacos calls
-            another, such as `stdio`.
-        tools: The tools, each the JSON object of the MCP protocol as Nacos returns it.
-        enabled: Whether the MCP server, with all its versions, is switched on in Nacos. One that is switched off
-            is returned all the same, with its tools and endpoints, so check it before connecting.
-        disabled_tools: The names of the tools that are switched off in Nacos, which `tools` holds all the same.
-        endpoints: Where to connect: the frontend endpoints of the definition if it has any, else the addresses
-            that the running processes registered. They are sorted by address, since the server orders them
-            differently from one answer to the next.
+        transport: `streamable-http` or `sse`, else the name that Nacos uses, such as `stdio`.
+        tools: The tools as JSON objects of the MCP protocol, including those that are switched off.
+        enabled: Whether the server is switched on in Nacos. One that is switched off is still returned, so check
+            this before you connect.
+        disabled_tools: The names of the tools that are switched off in Nacos.
+        endpoints: Where to connect, sorted by address: the frontend endpoints of the definition if it has any, else
+            the registered addresses.
     """
 
     name: str

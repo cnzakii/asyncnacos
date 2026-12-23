@@ -26,34 +26,27 @@ __all__ = ["SyncNamingClient"]
 
 
 class SyncNamingClient:
-    """A blocking client of the Nacos naming service, open while its `with` block runs.
+    """The blocking version of `asyncnacos.naming.NamingClient`, which documents the methods.
 
-    It runs an `asyncnacos.naming.NamingClient` on an event loop in a thread of its own, which entering starts and
-    leaving stops; see that class and its methods for what they do. Each method blocks until its async
-    counterpart returns. The methods may be called from several threads at once. Called outside the block, or
-    from a thread that runs an event loop, they raise RuntimeError.
+    The client works only inside its `with` block. Methods raise RuntimeError outside it, or in a thread that runs
+    an event loop. Several threads can use the client at once. Your `where` and `balancer` functions run in the
+    event loop thread.
     """
 
     def __init__(self, **kwargs: Unpack[ClientArgs]) -> None:
-        """Validate the arguments; nothing starts until the client is entered.
-
-        Args:
-            **kwargs: The arguments every client takes; see `ClientArgs`.
+        """Check the arguments, which are those of `asyncnacos.naming.NamingClient`.
 
         Raises:
-            ValueError: An argument is missing, unknown, of the wrong type or out of range.
+            ValueError: An argument is missing, unknown or invalid.
         """
         self._client = naming.NamingClient(**kwargs)
         self._portal = Portal(self._client, name="SyncNamingClient")
 
     def __enter__(self) -> Self:
-        """Start the event loop thread, connect and start the background work.
+        """Start the event loop thread and connect to a server, within the timeout.
 
         Raises:
-            UnavailableError: No server was ready within the timeout.
-            AuthError: The server refused the credentials.
-            ServerError: The login failed otherwise.
-            RuntimeError: The client is open already, or the calling thread runs an event loop.
+            RuntimeError: The client is already open, or the calling thread runs an event loop.
         """
         self._portal.__enter__()
         return self
@@ -65,14 +58,11 @@ class SyncNamingClient:
 
     @property
     def subscriptions(self) -> list[ServiceKey]:
-        """The services that at least one `subscribe` block follows, sorted."""
+        """The services that an open `subscribe` block follows, sorted."""
         return self._portal.run(lambda: self._client.subscriptions)
 
     def register(self, service: str, *instances: Instance, group: str = DEFAULT_GROUP) -> AbstractContextManager[None]:
-        """Keep ephemeral instances of a service registered while the context is open.
-
-        See `asyncnacos.naming.NamingClient.register`.
-        """
+        """Register ephemeral instances while the block runs; see `asyncnacos.naming.NamingClient.register`."""
         return self._portal.enter(self._client.register, service, *instances, group=group)
 
     def register_persistent(self, service: str, instance: Instance, *, group: str = DEFAULT_GROUP) -> None:
@@ -92,10 +82,7 @@ class SyncNamingClient:
         healthy_only: bool = False,
         where: InstancePredicate | None = None,
     ) -> list[ServiceInstance]:
-        """Return the instances of a service, asking the server unless `subscribe` follows it.
-
-        See `asyncnacos.naming.NamingClient.list_instances`; `where` runs in the thread of the event loop.
-        """
+        """Return the instances of a service; see `asyncnacos.naming.NamingClient.list_instances`."""
         return self._portal.call(
             self._client.list_instances, service, group=group, clusters=clusters, healthy_only=healthy_only, where=where
         )
@@ -109,10 +96,7 @@ class SyncNamingClient:
         where: InstancePredicate | None = None,
         balancer: Balancer = weighted_random,
     ) -> ServiceInstance | None:
-        """Pick one available instance, or None, asking the server unless `subscribe` follows the service.
-
-        See `asyncnacos.naming.NamingClient.select_one`; `where` and `balancer` run in the thread of the event loop.
-        """
+        """Pick one available instance, or return None; see `asyncnacos.naming.NamingClient.select_one`."""
         return self._portal.call(
             self._client.select_one, service, group=group, clusters=clusters, where=where, balancer=balancer
         )
@@ -125,27 +109,17 @@ class SyncNamingClient:
         clusters: Sequence[str] = (),
         where: InstancePredicate | None = None,
     ) -> AbstractContextManager[Iterator[ServiceInfo]]:
-        """Follow the instances of a service while the context is open.
-
-        See `asyncnacos.naming.NamingClient.subscribe`. The context yields a plain iterator, and `where` runs in the
-        thread of the event loop. The iteration ends when the client closes.
-        """
+        """Follow the instances of a service while the block runs; see `asyncnacos.naming.NamingClient.subscribe`."""
         return self._portal.iterate(self._client.subscribe, service, group=group, clusters=clusters, where=where)
 
     def list_services(self, *, group: str = DEFAULT_GROUP, page: int = 1, size: int = 100) -> Page[str]:
-        """Return one page of the names of the services of a group.
-
-        See `asyncnacos.naming.NamingClient.list_services`.
-        """
+        """Return one page of the service names of a group; see `asyncnacos.naming.NamingClient.list_services`."""
         return self._portal.call(self._client.list_services, group=group, page=page, size=size)
 
     def fuzzy_watch(
         self, service_pattern: str, *, group_pattern: str = "*"
     ) -> AbstractContextManager[Iterator[ServiceKeyEvent]]:
-        """Follow which services match the patterns; see `asyncnacos.naming.NamingClient.fuzzy_watch`.
-
-        The context yields a plain iterator. The iteration ends when the client closes.
-        """
+        """Follow which services match a pattern; see `asyncnacos.naming.NamingClient.fuzzy_watch`."""
         return self._portal.iterate(self._client.fuzzy_watch, service_pattern, group_pattern=group_pattern)
 
     def is_healthy(self) -> bool:

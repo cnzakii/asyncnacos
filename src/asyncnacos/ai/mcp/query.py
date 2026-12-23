@@ -44,6 +44,7 @@ def server_info(key: ServerKey, detail: wire.McpServerDetailInfo) -> McpServerIn
         tools=tuple(tools.tools or ()),
         enabled=detail.enabled,
         disabled_tools=frozenset(name for name, meta in (tools.tools_meta or {}).items() if not meta.enabled),
+        # The server orders them differently from one answer to the next.
         endpoints=tuple(sorted(endpoints, key=lambda each: (each.host, each.port, each.path, each.scheme))),
     )
 

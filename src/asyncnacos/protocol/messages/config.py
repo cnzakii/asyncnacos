@@ -213,7 +213,8 @@ class ConfigFuzzyWatchRequest(Request[ConfigFuzzyWatchResponse], frozen=True):
         group_key_pattern: The pattern of the group keys to watch.
         received_group_keys: The group keys the client already knows.
         watch_type: `WATCH` or `CANCEL_WATCH`.
-        initializing: Whether this is the first request for the pattern on the connection.
+        initializing: Whether the client has not yet received all the group keys that matched when the watch
+            started.
     """
 
     group_key_pattern: str | None = None

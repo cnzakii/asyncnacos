@@ -38,8 +38,8 @@ class Response(Message, frozen=True):
         error_code: The Nacos error code of a failure, or 0.
         message: A description of a failure.
         request_id: The `request_id` of the Request this answers.
-        busy_codes: The error codes with which a response of this type says that the server did nothing and asks
-            to be asked again later; a class attribute, never encoded.
+        busy_codes: The error codes that mean "the server did nothing, ask again later" for this type of response. A
+            class attribute, never encoded.
     """
 
     busy_codes: ClassVar[frozenset[int]] = frozenset()

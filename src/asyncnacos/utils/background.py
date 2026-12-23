@@ -16,10 +16,12 @@ Ts = TypeVarTuple("Ts")
 async def background(function: Callable[[*Ts], Coroutine[Any, Any, object]], *args: *Ts) -> AsyncGenerator[None]:
     """Run `function(*args)` in a task of its own while the block runs, and cancel it when the block exits.
 
-    The task may finish early by returning, which leaves the block running. It handles its own failures: one that
-    raises, or ends by a cancellation other than the exit of the block or of a scope around it, cancels the block,
-    and the `async with` raises RuntimeError from that failure. Otherwise an exception of the block, such as a
-    KeyboardInterrupt, reaches the caller as raised, never wrapped in an ExceptionGroup.
+    The task may return early; the block then goes on. The task must handle its own failures. If it raises, the
+    block is cancelled and the `async with` raises RuntimeError from that failure. The same happens if it ends by a
+    cancellation that neither the exit of the block nor a scope around it caused.
+
+    Otherwise an exception of the block, such as a KeyboardInterrupt, reaches the caller as raised, never wrapped in
+    an ExceptionGroup.
 
     Args:
         function: The async function to run.

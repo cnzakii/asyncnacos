@@ -7,7 +7,7 @@ import msgspec
 __all__ = ["DEFAULT_GROUP", "ConfigDraft", "ConfigItem", "ConfigKey", "ConfigKeyEvent", "ConfigPattern"]
 
 DEFAULT_GROUP = "DEFAULT_GROUP"
-"""The group of a configuration whose group is not given."""
+"""The group used when you give none."""
 
 # The rules of the server, alibaba/nacos@3.3.1:common/src/main/java/com/alibaba/nacos/common/paramcheck/ParamCheckRule.java:34-44
 _NAME = r"\A[A-Za-z0-9_.:-]+\Z"
@@ -27,7 +27,7 @@ Content = Annotated[str, msgspec.Meta(pattern=r"\S")]
 
 
 class ConfigKey(msgspec.Struct, frozen=True, kw_only=True, order=True):
-    """The identity of a configuration within the namespace of a client.
+    """The data id and group that identify a configuration in a namespace.
 
     Attributes:
         data_id: The data id.
@@ -51,16 +51,16 @@ class ConfigPattern(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class ConfigItem(msgspec.Struct, frozen=True, kw_only=True):
-    """A configuration as the server stores it, after the filters of the client have read it.
+    """A configuration that the client read.
 
     Attributes:
         data_id: The data id.
         group: The group.
-        content: The content.
-        md5: The MD5 of the stored content, for a compare-and-swap publish.
-        type: The content type the publisher declared, such as `yaml`, or None.
+        content: The content, after the filters.
+        md5: The MD5 of the stored content, before the filters; see `cas_md5` of `ConfigClient.publish`.
+        type: The content type, such as `yaml`, or None.
         encrypted_data_key: The data key of encrypted content, or None.
-        last_modified: When the server last changed it, in milliseconds since the epoch, or None.
+        last_modified: The time of the last change, in milliseconds since the epoch, or None.
     """
 
     data_id: str
@@ -78,13 +78,13 @@ class ConfigItem(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class ConfigDraft(msgspec.Struct, frozen=True, kw_only=True):
-    """A configuration on its way to the server, as the filters of the client see it.
+    """A configuration to publish, as the filters see it.
 
     Attributes:
         data_id: The data id.
         group: The group.
-        content: The content, which is not blank.
-        type: The content type, such as `yaml`, or None for `text`.
+        content: The content; not blank.
+        type: The content type, such as `yaml`. None means `text`.
         encrypted_data_key: The data key of encrypted content, or None.
     """
 
@@ -104,7 +104,7 @@ class ConfigKeyEvent(msgspec.Struct, frozen=True, kw_only=True):
     """A configuration started or stopped matching a fuzzy watch.
 
     Attributes:
-        kind: `added` when it started matching, `removed` when it stopped.
+        kind: `added` or `removed`.
         key: The configuration.
     """
 

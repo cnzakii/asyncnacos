@@ -15,12 +15,10 @@ __all__ = ["SyncConfigClient"]
 
 
 class SyncConfigClient:
-    """A blocking client of the Nacos configuration service, open while its `with` block runs.
+    """The blocking version of `asyncnacos.config.ConfigClient`, which documents the methods.
 
-    It runs an `asyncnacos.config.ConfigClient` on an event loop in a thread of its own, which entering starts and
-    leaving stops; see that class and its methods for what they do. Each method blocks until its async
-    counterpart returns. The methods may be called from several threads at once. Called outside the block, or
-    from a thread that runs an event loop, they raise RuntimeError.
+    The client works only inside its `with` block. Methods raise RuntimeError outside it, or in a thread that runs
+    an event loop. Several threads can use the client at once.
     """
 
     def __init__(
@@ -30,27 +28,19 @@ class SyncConfigClient:
         app_name: str | None = None,
         **kwargs: Unpack[ClientArgs],
     ) -> None:
-        """Validate the arguments; nothing starts until the client is entered.
-
-        Args:
-            filters: Applied in order to what is published, and in reverse order to what is read.
-            app_name: The name of the application; see `asyncnacos.config.ConfigClient`.
-            **kwargs: The arguments every client takes; see `ClientArgs`.
+        """Check the arguments, which are those of `asyncnacos.config.ConfigClient`.
 
         Raises:
-            ValueError: An argument is missing, unknown, of the wrong type or out of range.
+            ValueError: An argument is missing, unknown or invalid.
         """
         self._client = config.ConfigClient(filters=filters, app_name=app_name, **kwargs)
         self._portal = Portal(self._client, name="SyncConfigClient")
 
     def __enter__(self) -> Self:
-        """Start the event loop thread, connect and start the background work.
+        """Start the event loop thread and connect to a server, within the timeout.
 
         Raises:
-            UnavailableError: No server was ready within the timeout.
-            AuthError: The server refused the credentials.
-            ServerError: The login failed otherwise.
-            RuntimeError: The client is open already, or the calling thread runs an event loop.
+            RuntimeError: The client is already open, or the calling thread runs an event loop.
         """
         self._portal.__enter__()
         return self
@@ -61,7 +51,7 @@ class SyncConfigClient:
         self._portal.__exit__(exc_type, exc, traceback)
 
     def get(self, data_id: str, *, group: str = DEFAULT_GROUP) -> ConfigItem | None:
-        """Read a configuration, or return None when it does not exist; see `asyncnacos.config.ConfigClient.get`."""
+        """Read a configuration, or return None if it does not exist; see `asyncnacos.config.ConfigClient.get`."""
         return self._portal.call(self._client.get, data_id, group=group)
 
     def publish(
@@ -73,10 +63,7 @@ class SyncConfigClient:
         type: str | None = None,
         cas_md5: str | None = None,
     ) -> None:
-        """Create or replace a configuration; see `asyncnacos.config.ConfigClient.publish`.
-
-        As there, a publish with `cas_md5` that raises UnansweredError may have been written all the same.
-        """
+        """Create or replace a configuration; see `asyncnacos.config.ConfigClient.publish`."""
         self._portal.call(self._client.publish, data_id, content, group=group, type=type, cas_md5=cas_md5)
 
     def remove(self, data_id: str, *, group: str = DEFAULT_GROUP) -> None:
@@ -84,19 +71,13 @@ class SyncConfigClient:
         self._portal.call(self._client.remove, data_id, group=group)
 
     def watch(self, data_id: str, *, group: str = DEFAULT_GROUP) -> AbstractContextManager[Iterator[ConfigItem | None]]:
-        """Follow a configuration while the context is open; see `asyncnacos.config.ConfigClient.watch`.
-
-        The context yields a plain iterator. The iteration ends when the client closes.
-        """
+        """Follow a configuration while the block runs; see `asyncnacos.config.ConfigClient.watch`."""
         return self._portal.iterate(self._client.watch, data_id, group=group)
 
     def fuzzy_watch(
         self, data_id_pattern: str, *, group_pattern: str = "*"
     ) -> AbstractContextManager[Iterator[ConfigKeyEvent]]:
-        """Follow which configurations match the patterns; see `asyncnacos.config.ConfigClient.fuzzy_watch`.
-
-        The context yields a plain iterator. The iteration ends when the client closes.
-        """
+        """Follow which configurations match a pattern; see `asyncnacos.config.ConfigClient.fuzzy_watch`."""
         return self._portal.iterate(self._client.fuzzy_watch, data_id_pattern, group_pattern=group_pattern)
 
     def is_healthy(self) -> bool:

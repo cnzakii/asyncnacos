@@ -89,27 +89,29 @@ class _Open(msgspec.Struct, frozen=True):
 
 
 class NamingClient:
-    """A client of the Nacos naming service, open while its `async with` block runs.
+    """A client for the Nacos naming service: it registers and finds service instances.
 
-    Entering connects to a server and starts the background work: keeping the registered instances, the
-    subscriptions and the fuzzy watches on each session, reading the failover data of followed services and
-    saving snapshots. Leaving normally ends every subscription and watch, saves pending snapshots and closes the
-    connection, with which the server drops the ephemeral instances, subscriptions and watches of the client.
-    Leaving by an exception or a cancellation releases everything at once. Background failures are logged and
-    retried, never raised into the block.
+    The client works only inside its `async with` block; outside it, methods raise RuntimeError. You can enter it
+    again after the block has ended.
 
-    Calling a method outside the block raises RuntimeError. One block may be open at a time: entering the client
-    while it is open raises RuntimeError, and entering it again after its block has left reconnects.
+    The client reconnects by itself, restores its registrations, subscriptions and watches, and logs background
+    errors.
+
+    With a `storage`, a failover file overrides the server. If the server fails, the last snapshot is used, unless
+    the server refused the permission.
+
+    Calling Nacos or entering a block can raise UnavailableError, UnansweredError, AuthError or ServerError; see
+    `asyncnacos.exceptions`.
     """
 
     def __init__(self, **kwargs: Unpack[ClientArgs]) -> None:
-        """Validate the arguments; nothing connects until the client is entered.
+        """Check the arguments. The client connects when its block starts.
 
         Args:
-            **kwargs: The arguments every client takes; see `ClientArgs`.
+            **kwargs: See `ClientArgs`.
 
         Raises:
-            ValueError: An argument is missing, unknown, of the wrong type or out of range.
+            ValueError: An argument is missing, unknown or invalid.
         """
         self._settings = Settings.from_args(**kwargs)
         self._entry = SingleEntry("NamingClient")
@@ -117,13 +119,10 @@ class NamingClient:
         self._stack = AsyncExitStack()
 
     async def __aenter__(self) -> Self:
-        """Connect and start the background work.
+        """Connect to a server, within the timeout.
 
         Raises:
-            UnavailableError: No server was ready within the timeout.
-            AuthError: The server refused the credentials.
-            ServerError: The login failed otherwise.
-            RuntimeError: The client is open already.
+            RuntimeError: The client is already open.
         """
         settings = self._settings
         namespace = settings.namespace or PUBLIC_NAMESPACE
@@ -156,69 +155,55 @@ class NamingClient:
 
     @property
     def subscriptions(self) -> list[ServiceKey]:
-        """The services that at least one `subscribe` block follows, sorted."""
+        """The services that an open `subscribe` block follows, sorted."""
         return self._opened.subscriptions.keys
 
     def register(
         self, service: str, *instances: Instance, group: str = DEFAULT_GROUP
     ) -> AbstractAsyncContextManager[None]:
-        """Keep ephemeral instances of a service registered while the context is open.
+        """Register ephemeral instances of a service while the `async with` block runs.
 
-        Blocks of one service may overlap: the server holds the union of the instances of the open blocks, and
-        leaving a block removes only what no other open block registers. An instance is identified by its
-        address, port and cluster; of two blocks that describe one instance, the one opened later wins. The
-        instances are registered again after each reconnection.
+        They are registered again after a reconnection, and removed when the block ends, also by an exception or a
+        cancellation. If entering times out, the registration is undone.
 
-        Entering the block and leaving it normally wait up to the timeout for the server to take the change;
-        leaving then leaves the rest to the background. Leaving by an exception or a cancellation leaves the
-        change to the background at once.
+        Blocks of the same service add up: leaving one keeps the instances that another open block registers.
+        Instances with the same ip, port and cluster are the same, and the block opened last wins.
 
         Args:
-            service: The service name: not blank, without whitespace or `@@`.
-            *instances: The instances, at least one.
-            group: The group: letters, digits and `_-.:`.
+            service: At most 512 characters, without whitespace, Chinese characters or `@@`, and not starting with
+                `@`.
+            *instances: At least one instance.
+            group: ASCII letters, digits and `_-.:`, at most 128.
 
         Raises:
-            ValueError: `service`, `group` or an instance is invalid, or no instance is given, on calling.
-            UnavailableError: On entering, no server answered within the timeout: as UnansweredError when the
-                registration was sent, which is taken back in the background if it reached the server.
-            AuthError: On entering, the server refused the permission.
-            ServerError: On entering, the server refused the registration, such as for a service of persistent
-                instances.
+            ValueError: An argument is invalid.
+            ServerError: The server refused, for example because the service has persistent instances.
         """
         arguments = {"service": service, "group": group, "instances": msgspec.to_builtins(instances)}
         registration = msgspec.convert(arguments, _Registration)
         return self._opened.registrations.register(registration.key, registration.instances)
 
     async def register_persistent(self, service: str, instance: Instance, *, group: str = DEFAULT_GROUP) -> None:
-        """Register a persistent instance, which stays on the server until it is deregistered.
+        """Register an instance that stays on the server until you deregister it.
 
         Args:
-            service: The service name: not blank, without whitespace or `@@`.
+            service: See `register`.
             instance: The instance.
-            group: The group: letters, digits and `_-.:`.
+            group: See `register`.
 
         Raises:
-            ValueError: `service`, `group` or `instance` is invalid.
-            UnavailableError: No server answered.
-            AuthError: The server refused the credentials or the permission.
-            ServerError: The server refused the registration, such as for a service of ephemeral instances.
+            ValueError: An argument is invalid.
+            ServerError: The server refused, for example because the service has ephemeral instances.
         """
         await self._update_persistent(_persistent(service, group, instance), register=True)
 
     async def deregister_persistent(self, service: str, instance: Instance, *, group: str = DEFAULT_GROUP) -> None:
-        """Deregister a persistent instance, such as one of `ServiceInstance.to_instance`.
+        """Remove a persistent instance, found by its ip, port and cluster.
 
-        Args:
-            service: The service name.
-            instance: The instance, identified by its address, port and cluster.
-            group: The group.
+        Convert an instance from `list_instances` with `ServiceInstance.to_instance`.
 
         Raises:
-            ValueError: `service`, `group` or `instance` is invalid.
-            UnavailableError: No server answered.
-            AuthError: The server refused the credentials or the permission.
-            ServerError: The server refused the deregistration.
+            ValueError: An argument is invalid.
         """
         await self._update_persistent(_persistent(service, group, instance), register=False)
 
@@ -231,27 +216,20 @@ class NamingClient:
         healthy_only: bool = False,
         where: InstancePredicate | None = None,
     ) -> list[ServiceInstance]:
-        """Return the instances of a service, asking the server each time unless `subscribe` follows it.
+        """Return the instances of a service, or an empty list if it has none.
 
-        On a hot path, keep a `subscribe` block open on the service: a followed service is read from what its
-        subscription holds, without a request. Any other is read from its failover data, else from the server,
-        else, when the server fails for any reason but a refused permission, from its snapshot.
+        Each call asks the server. While a `subscribe` block follows the service, calls answer from memory instead:
+        keep one open if you call this often.
 
         Args:
-            service: The service name.
-            group: The group.
-            clusters: The clusters to select from; empty selects all.
-            healthy_only: Return only the healthy, enabled instances of a positive weight.
-            where: Selects the instances for which it returns True; None selects all.
-
-        Returns:
-            The instances, empty when the service has none.
+            service: See `register`.
+            group: See `register`.
+            clusters: Only these clusters. Empty means all.
+            healthy_only: Only instances that are healthy, enabled and have a positive weight.
+            where: Only instances for which this returns True.
 
         Raises:
             ValueError: `service`, `group` or a cluster is invalid.
-            UnavailableError: No server answered and the service has no snapshot.
-            AuthError: The server refused the permission, whether or not there is a snapshot.
-            ServerError: The server answered with another failure and the service has no snapshot.
         """
         selection = _selection(service, group, clusters)
         info = await self._opened.subscriptions.read(selection.key)
@@ -266,28 +244,19 @@ class NamingClient:
         where: InstancePredicate | None = None,
         balancer: Balancer = weighted_random,
     ) -> ServiceInstance | None:
-        """Pick one available instance, asking the server each time unless `subscribe` follows the service.
+        """Pick one healthy, enabled instance with a positive weight, or return None.
 
-        The instances of `clusters` that `where` selects and that are available (healthy, enabled and of a
-        positive weight) go to `balancer`, which picks one; see `ServiceInfo.select_one`. The instances are read as
-        `list_instances` reads them, so on a hot path keep a `subscribe` block open on the service and call
-        `ServiceInfo.select_one` on what it yields.
+        Like `list_instances`, this answers from memory while a `subscribe` block follows the service.
 
         Args:
-            service: The service name.
-            group: The group.
-            clusters: The clusters to select from; empty selects all.
-            where: Selects the instances for which it returns True; None selects all.
-            balancer: Picks one of the available instances; by default, by weight at random.
-
-        Returns:
-            The instance, or None when no instance qualifies or the balancer picks none.
+            service: See `register`.
+            group: See `register`.
+            clusters: Only these clusters. Empty means all.
+            where: Only instances for which this returns True.
+            balancer: Picks one of the remaining instances; by default at random, by weight.
 
         Raises:
             ValueError: `service`, `group` or a cluster is invalid.
-            UnavailableError: No server answered and the service has no snapshot.
-            AuthError: The server refused the permission, whether or not there is a snapshot.
-            ServerError: The server answered with another failure and the service has no snapshot.
         """
         selection = _selection(service, group, clusters)
         info = await self._opened.subscriptions.read(selection.key)
@@ -301,52 +270,36 @@ class NamingClient:
         clusters: Sequence[str] = (),
         where: InstancePredicate | None = None,
     ) -> AbstractAsyncContextManager[AsyncIterator[ServiceInfo]]:
-        """Follow the instances of a service while the context is open.
+        """Follow the instances of a service while the `async with` block runs.
 
-        The iterator yields the current selection first, then each selection whose instances differ from the
-        last one yielded, an empty one included. A reader that falls behind skips to the latest selection. The
-        iteration ends when the client closes. A wait for the next selection that is cancelled, as by a timeout,
-        loses nothing, and the iteration goes on.
+        The iterator yields the current instances, which may be none, then the new ones after each change. A slow
+        reader skips to the latest value. The iteration ends when the client closes. A timeout around `anext` ends
+        only that wait and loses nothing.
 
-        Failover data of the service wins over the server, and a change to it is seen within 5 seconds. Once it
-        is deleted, the iteration returns to the server value, or keeps the failover value until the server sends
-        one. When the server fails on entering, for any reason but a refused permission, the snapshot stands in
-        until a subscription succeeds.
-
-        Subscriptions of one service share one subscription on the server, which is made again after each
-        reconnection and ended when the last of them leaves normally.
+        A change to failover data is seen within 5 seconds.
 
         Args:
-            service: The service name.
-            group: The group.
-            clusters: The clusters to select from; empty selects all.
-            where: Selects the instances for which it returns True; None selects all.
+            service: See `register`.
+            group: See `register`.
+            clusters: Only these clusters. Empty means all.
+            where: Only instances for which this returns True.
 
         Raises:
-            ValueError: `service`, `group` or a cluster is invalid, on calling.
-            UnavailableError: On entering, no server answered and the service has no snapshot.
-            AuthError: On entering, the server refused the permission, whether or not there is a snapshot.
-            ServerError: On entering, the server answered with another failure and the service has no snapshot.
+            ValueError: `service`, `group` or a cluster is invalid.
         """
         selection = _selection(service, group, clusters)
         return self._opened.subscriptions.subscribe(selection.key, selection.clusters, where)
 
     async def list_services(self, *, group: str = DEFAULT_GROUP, page: int = 1, size: int = 100) -> Page[str]:
-        """Return one page of the names of the services of a group.
+        """Return one page of the service names in a group.
 
         Args:
-            group: The group.
+            group: See `register`.
             page: The page, starting at 1.
             size: The number of names per page, at least 1.
 
-        Returns:
-            The names of the page and the number of services of the group.
-
         Raises:
-            ValueError: `group`, `page` or `size` is invalid.
-            UnavailableError: No server answered.
-            AuthError: The server refused the permission.
-            ServerError: The server answered with another failure.
+            ValueError: An argument is invalid.
         """
         listing = msgspec.convert({"group": group, "page": page, "size": size}, _Listing)
         opened = self._opened
@@ -364,30 +317,24 @@ class NamingClient:
     def fuzzy_watch(
         self, service_pattern: str, *, group_pattern: str = "*"
     ) -> AbstractAsyncContextManager[AsyncIterator[ServiceKeyEvent]]:
-        """Follow which services of the namespace match the patterns while the context is open.
+        """Follow which services match a pattern while the `async with` block runs.
 
-        Needs Nacos 3. A pattern is exact, `*`, `prefix*`, `*suffix` or `*infix*`. The iterator yields an `added`
-        event for each matching service the server reports, then `added` and `removed` events as services start
-        and stop matching. A reader that falls behind gets at most one pending event per service, and none for a
-        service that came and went meanwhile. The iteration ends when the client closes. A wait for the next
-        event that is cancelled, as by a timeout, loses nothing, and the iteration goes on.
+        Needs Nacos 3. A pattern is an exact name, `*`, `prefix*`, `*suffix` or `*infix*`.
 
-        Watches of one pattern share one watch on the server, which is watched again after each reconnection. If
-        the client reconnects to a server that cannot keep the watch, the iteration raises; a watch started
-        afterwards starts afresh.
+        The iterator yields an `added` event for each current match, then `added` and `removed` events as matches
+        change. A slow reader gets only the net change of each service. The iteration ends when the client closes. A
+        timeout around `anext` ends only that wait and loses nothing.
 
         Args:
-            service_pattern: The pattern of the service names.
-            group_pattern: The pattern of the groups; `*` matches every group.
+            service_pattern: The pattern for service names.
+            group_pattern: The pattern for groups.
 
         Raises:
-            ValueError: A pattern is invalid, on calling.
-            UnsupportedError: On entering, the server has no fuzzy watch; while iterating, the client
-                reconnected to such a server.
-            UnavailableError: On entering, no server answered.
-            AuthError: On entering, the server refused the permission.
-            ServerError: On entering, the server refused the watch, such as for too many patterns; while
-                iterating, it refused it again after a reconnection.
+            ValueError: A pattern is invalid.
+            UnsupportedError: The server has no fuzzy watch. Also raised while iterating, after a reconnection to
+                such a server.
+            ServerError: The server refused the watch. Also raised while iterating, for too many patterns or
+                matches.
         """
         watched = msgspec.convert({"service": service_pattern, "group": group_pattern}, ServicePattern)
         return self._opened.fuzzy.watch(watched)

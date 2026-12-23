@@ -56,15 +56,17 @@ async def connect_grpc(
 ) -> AsyncGenerator[Rpc]:
     """Keep a connection to one of the servers while the context is open.
 
-    A supervisor task connects to the servers in turn from a random start, waits with the backoff after each round
-    in which every server failed, and reconnects whenever the connection is lost, fails its health check, is reset
-    by the server, is unknown to the server, or its server leaves the list. The health check runs when nothing went
+    A supervisor task tries the servers in turn, from a random start. When every server of a round has failed, it
+    waits with the backoff. It reconnects when the connection is lost, fails its health check, is reset by the
+    server or is unknown to the server, and when its server leaves the list. The health check runs when nothing went
     through the connection for `keepalive` seconds. A connection that ends within a few seconds counts as a failed
-    attempt. Pushes other than client detection and connect reset go to `handle`. The channels connect directly,
-    ignoring proxy environment variables such as `grpc_proxy`.
+    attempt.
 
-    Leaving the context normally ends the stream after answering the push in progress; an exception or a cancellation
-    releases everything at once. Either way the iterations of `Rpc.sessions` end.
+    The connection answers client detection and connect reset itself; other pushes go to `handle`. The channels
+    connect directly, ignoring proxy environment variables such as `grpc_proxy`.
+
+    Leaving the context normally ends the stream after answering the push in progress; an exception or a
+    cancellation releases everything at once. Either way the iterations of `Rpc.sessions` end.
 
     Args:
         module: The service module, sent as the `module` label.
@@ -75,8 +77,8 @@ async def connect_grpc(
         tls: TLS settings, or None for plaintext channels.
         timeout: Seconds that entering waits for the first connection, and the default time limit of a request,
             retries included.
-        backoff: The delays between rounds of failed connection attempts, and between the requests that a server
-            answers busy.
+        backoff: The delays between rounds of failed connection attempts, and between tries of a request while the
+            server is busy.
         keepalive: Seconds without traffic after which the connection is health checked.
         port_offset: Added to the port of a server address to get its gRPC port.
         labels: Extra labels of the connection setup; `source`, `module` and `tls.enable` are always set.

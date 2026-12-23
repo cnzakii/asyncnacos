@@ -1,4 +1,4 @@
-"""Backoff, the policy that spaces reconnection and retry attempts."""
+"""Backoff, the delays between reconnection and retry attempts."""
 
 import random
 from collections.abc import Iterator
@@ -9,13 +9,16 @@ __all__ = ["Backoff"]
 
 
 class Backoff(msgspec.Struct, frozen=True, kw_only=True):
-    """Exponentially growing delays with random jitter.
+    """Delays that grow exponentially, with random jitter.
+
+    A value out of range raises ValueError.
 
     Attributes:
-        initial: The first delay, in seconds.
-        multiplier: The factor between one delay and the next.
-        maximum: The longest delay, in seconds.
-        jitter: The fraction by which each delay varies at random, in both directions.
+        initial: The first delay in seconds, before jitter. More than 0.
+        multiplier: The factor between one delay and the next. At least 1.
+        maximum: The longest delay in seconds, before jitter. At least `initial`. Jitter can make a delay longer
+            than this.
+        jitter: The fraction by which each delay varies at random, up or down. At least 0 and less than 1.
     """
 
     initial: float = 0.1
@@ -33,7 +36,7 @@ class Backoff(msgspec.Struct, frozen=True, kw_only=True):
             raise ValueError("Backoff needs 0 <= jitter < 1")
 
     def delays(self) -> Iterator[float]:
-        """Yield the delays before each attempt after the first, without end."""
+        """Yield the delay before each attempt after the first, without end."""
         delay = self.initial
         while True:
             yield delay * random.uniform(1 - self.jitter, 1 + self.jitter)
