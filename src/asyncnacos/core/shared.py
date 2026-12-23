@@ -60,15 +60,14 @@ class _Entry(Generic[V]):
 class SharedEntries(Mapping[K, V]):
     """Reference-counted entries, each held on the server for as long as a user holds it, on every session.
 
-    The mapping is what the client wants the server to hold, and a Reconciler alone makes each session hold it,
-    through `EntryLifecycle.sync`: it replays every entry on each new session, syncs it again every `interval`
-    seconds and retries what fails; see Reconciler. The first `join` of a key creates its entry, which the
-    mapping shows at once, then opens it; later joins wait for that opening and share its outcome, so a failed
-    opening fails all of them and the next join starts afresh. When its last user leaves, the entry leaves the
-    mapping; a user that leaves normally then waits, within the timeout, for the server to release it. `end`
-    ends an entry that a session cannot hold, whoever uses it.
+    The mapping is what the client wants the server to hold. It has the value of every key with an entry, including
+    one still opening. Only a Reconciler makes the sessions hold it, through `EntryLifecycle.sync`: it replays every
+    entry on each new session, syncs it again every `interval` seconds and retries what fails.
 
-    The mapping holds the value of every key that has an entry, including one still opening.
+    The first `join` of a key creates its entry, which the mapping shows at once, then opens it. Later joins wait
+    for that opening and share its outcome: if it fails, all of them fail, and the next join starts afresh. When its
+    last user leaves, the entry leaves the mapping. If that user leaves normally, it then waits, within the timeout,
+    for the server to release the entry. `end` ends an entry that a session cannot hold, whoever uses it.
     """
 
     def __init__(
@@ -136,11 +135,12 @@ class SharedEntries(Mapping[K, V]):
         self._reconciler.mark(*keys)
 
     def end(self, key: K, value: V, error: Exception) -> None:
-        """End the entry of `key` that has `value`, which a session cannot hold for `error`; never waits.
+        """End the entry of `key`, because a session cannot hold it for `error`; never waits.
 
         The entry leaves the mapping, the session releases it, and the next join of its key opens a new entry. A
-        join still waiting for its opening raises `error`; the users that hold it, whom the caller told why, leave
-        it without effect. An entry of another value is left alone.
+        join still waiting for the opening raises `error`. Users that already hold the entry are not told here: the
+        caller tells them, and their leaving then has no effect. Nothing happens if the entry of `key` has another
+        value than `value`.
         """
         entry = self._entries.get(key)
         if entry is not None and entry.value is value:

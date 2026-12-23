@@ -33,7 +33,7 @@ UNSUPPORTED = "The server does not support locks, which need Nacos 3.3 or later"
 
 
 class Undo(msgspec.Struct, frozen=True):
-    """What the server may hold for an owner that gave up, the key under which a Reconciler takes it back.
+    """What the server may hold for an owner that gave up. A Reconciler uses it as a key, to take it back.
 
     Attributes:
         operation: What takes it back: RELEASE for a lock, CANCEL_WAIT for a place in the queue.
@@ -69,23 +69,22 @@ def outcome(response: LockOperationResponse) -> LockResult:
 class Holdings:
     """What the server may hold for the owners of one session: their leases, their waits and what is being undone.
 
-    Every operation on an owner goes on the session that its acquisition was sent on, so an answer certainly came
-    on it. The server frees the locks of a connection and drops its waiters when the connection closes, so `end`
-    voids all of it at once: every lease still held is lost, every waiting acquisition wakes to join the queue of
-    the next session, and what was being undone is forgotten with the session.
+    Every operation of an owner goes on the session that its acquisition was sent on. When a connection closes, the
+    server frees its locks and drops its waiters. So `end` clears everything at once: every lease still held is
+    lost, every waiting acquisition wakes to join the queue of the next session, and what was being undone is
+    forgotten.
 
-    `undo` declares that the server holds nothing for an owner that gave up, which the Reconciler of the locks
-    makes true as it does any released key, by its one failure policy: a lock with a RELEASE, a place in the
+    `undo` takes back what the server may hold for an owner that gave up: a lock with a RELEASE, a place in the
     queue with a CANCEL_WAIT. The server checks both against the owner, so they change nothing when it holds
-    nothing. Each is sent on its own, so that none waits for another, until the server answers it or keeps
-    nothing of the owner anyway.
+    nothing. The Reconciler of the locks sends each on its own, so that none waits for another. It retries by its
+    one failure policy, until the server answers or keeps nothing of the owner anyway.
 
     Attributes:
         session: The session.
         leases: The leases acquired on the session and still held.
         waiters: The owners that may wait in the queue of the session, each with the event that wakes its
-            acquisition, which a notification of the server sets, as does the end of the session.
-        ended: Set once the session ended, or the client closed: the holdings then undo nothing more.
+            acquisition. A notification of the server sets the event, and so does the end of the session.
+        ended: Set once the session ended or the client closed. Nothing is undone after that.
     """
 
     def __init__(self, session: Session, undoing: Reconciler[Undo, None]) -> None:
@@ -102,14 +101,14 @@ class Holdings:
         self._undoing = undoing
 
     def undo(self, instance: LockInstance, operation: LockOperation, deadline: float) -> Undo:
-        """Have `operation` sent for the owner of `instance` in the background while the session lasts; never waits.
+        """Send `operation` for the owner of `instance` in the background while the session lasts; never waits.
 
         Args:
             instance: The lock, and the owner that may hold it or wait for it.
             operation: RELEASE or CANCEL_WAIT.
-            deadline: When the server keeps nothing of the owner anyway, on the clock of AnyIO: the
-                TTL after the last request that may have granted or renewed the lock was sent, or the wait time
-                after the last one that may have queued the owner.
+            deadline: When the server keeps nothing of the owner anyway, on the clock of AnyIO. For a RELEASE, that
+                is the TTL after the last request that may have granted or renewed the lock was sent. For a
+                CANCEL_WAIT, it is the wait time after the last request that may have queued the owner.
 
         Returns:
             What is being undone, for `undone`.
@@ -122,7 +121,7 @@ class Holdings:
     async def undone(self, *undos: Undo) -> None:
         """Return once the server did each of `undos`, or keeps nothing of it anyway.
 
-        That is when the Reconciler gave it up, when its deadline passed and when the session ended.
+        The latter is the case when the Reconciler gave it up, its deadline passed or the session ended.
         """
         for undo in undos:
             await self._undoing.settled(undo, patient=True)
@@ -137,8 +136,10 @@ class Holdings:
 
 
 class _LeaseState(enum.Enum):
-    """Whether a lease is held. LOST is final; RELEASED turns LOST only when the server answers the release that the
-    client no longer held the lock."""
+    """Whether a lease is held. LOST is final.
+
+    RELEASED turns into LOST only if the server answers the release that the client no longer held the lock.
+    """
 
     HELD = "held"
     RELEASED = "released"
@@ -146,36 +147,25 @@ class _LeaseState(enum.Enum):
 
 
 class Lease:
-    """A lock that the client holds, from its acquisition until it is released or lost.
+    """A lock that the client holds until it is released or lost.
 
-    The server keeps the lock for its TTL after the acquisition and after each renewal, and only while the
-    connection that acquired it stays open. Until the lease is released, the client renews it every third of the
-    TTL, at most 10 seconds apart. The lease is lost, for good, when:
+    The client renews it every third of its TTL, and at least every 10 seconds. It is lost for good when its
+    connection closes, the server says so, no renewal succeeds within the TTL, or the client closes.
 
-    - the connection that acquired it closes, since the server then frees the lock;
-    - the server answers that the client no longer holds the lock;
-    - no renewal succeeds within the TTL, counted from when the last successful one was sent, or, with
-      `renew=False`, the TTL runs out after the acquisition;
-    - the client closes.
+    Losing the lease of a `lock` block cancels your code at its next `await`. Losing one from `acquire` or
+    `try_acquire`, or any lease of the blocking API, cancels nothing: check `held` before each step that needs the
+    lock.
 
-    `release` does not release a lost lease. Only when a renewal got no answer, and so may still have reached the
-    server, does the client have the server release the lock, in the background.
-
-    Losing the lease of a `lock` block cancels the body at its next `await`, and the block raises LockLostError.
-    Losing one that `acquire` or `try_acquire` returned cancels nothing: the loss is logged, `held` turns false
-    and `release` raises LockLostError, so check `held` before each side effect that needs the lock.
-
-    The limits are those of any lock with a TTL. A body is cancelled only at an `await`, so it may run on after
-    the server freed the lock, and what it already wrote is not undone. A holder cut off from the server cannot
-    know that it lost the lock until the connection is found dead or its TTL runs out. Nacos gives no fencing
-    token, so data that two holders must never both write needs an idempotent write or a version check.
+    Two owners can overlap for a while. Your code runs on until its next `await`, and after a network cut the client
+    may notice the loss only when the TTL runs out. Nacos gives no fencing token, so if a late write would do harm,
+    make it idempotent or check a version.
 
     Attributes:
         key: The name of the lock.
     """
 
     def __init__(self, rpc: Rpc, instance: LockInstance, *, sent: float, holdings: Holdings) -> None:
-        """Hold a lock that the server granted to `instance`; the client makes leases, not their users.
+        """Hold a lock that the server granted to `instance`. Only the client creates leases.
 
         Args:
             rpc: The transport.
@@ -203,24 +193,20 @@ class Lease:
 
     @property
     def held(self) -> bool:
-        """Whether the client still holds the lock: true until the lease is released or lost, or its TTL runs out.
+        """Whether the client still holds the lock, as far as it knows.
 
-        It turns false once the TTL has passed since the last successful renewal was sent, also before the client
-        notices the loss, as while a blocking call keeps its event loop from running. It says what the client
-        knows, which is behind the server by up to the TTL when the connection is cut. Any thread may read it.
+        It turns false when the TTL runs out, even while blocking code holds up the event loop. After a network cut,
+        it may stay true for up to the TTL after the server freed the lock. Any thread may read it.
         """
         return self._state is _LeaseState.HELD and self._clock() < self._expires
 
     async def release(self) -> None:
-        """Release the lock and stop renewing it; once released, calling again or leaving the block does nothing.
+        """Release the lock. Releasing it again does nothing.
 
-        If the server does not answer within the timeout, or answers with an error, the release goes on in the
-        background until the lock would have expired, as long as the connection that acquired it stays open.
+        If the server does not answer, nothing is raised and the client keeps trying in the background.
 
         Raises:
-            LockLostError: The lease was lost, its TTL has run out, or the server answers that the client did not
-                hold the lock any more, on this call and every later one; the server may have given the lock to
-                another owner.
+            LockLostError: The lock was lost before its release. Every later call raises this too.
         """
         if self._state is _LeaseState.HELD and not self.held:
             # Its TTL ran out before its renewal could notice, as while a blocking call kept the event loop busy.
@@ -332,10 +318,12 @@ class Lease:
 async def hold(lease: Lease) -> AsyncGenerator[None]:
     """Cancel the block when `lease` is lost, and release the lease when the block ends.
 
-    Losing the lease cancels the block at its next `await`, and leaving then raises LockLostError. Leaving by an
-    exception or a cancellation leaves the release of a lease still held to the background of its session, and
-    propagates it. The lease is renewed by whoever keeps it, not by the block, whose cancellation from outside
-    stops no renewal while a shielded body runs on.
+    If the lease is lost, the block is cancelled at its next `await`, and leaving it raises LockLostError. If the
+    block ends by an exception or a cancellation, that propagates, and a lease still held is released in the
+    background of its session.
+
+    The lease is not renewed by the block. So a cancellation from outside does not stop the renewal while a shielded
+    body still runs.
     """
     try:
         # Losing the lease cancels the body; the guard ends that cancellation alone, and the release below then

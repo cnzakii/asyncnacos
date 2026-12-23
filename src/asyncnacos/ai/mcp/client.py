@@ -55,36 +55,28 @@ class _Open(msgspec.Struct, frozen=True):
 
 
 class McpRegistryClient:
-    """A client of the MCP registry of Nacos, open while its `async with` block runs.
+    """A client for the MCP registry of Nacos. Needs Nacos 3.
 
-    Nacos keeps, for each name and version of an MCP server, a definition, which is its description, its
-    transport and its tools, and the addresses of the processes that serve it. A process that serves one
-    publishes the definition with `publish` and keeps its address there with `register`; a program that calls
-    one finds where to connect with `get` or `subscribe`. The client speaks to Nacos alone: connecting to an
-    MCP server and calling its tools is the work of an MCP library.
+    `publish` creates a version of an MCP server, and `register` adds the address of a process that serves it. `get`
+    and `subscribe` tell you where to connect. To connect and call tools, use an MCP library.
 
-    The MCP registry needs Nacos 3; on Nacos 2 every method raises UnsupportedError. The client keeps no local
-    copy of what it reads, so it takes no `storage`.
+    The client works only inside its `async with` block; outside it, methods raise RuntimeError. You can enter it
+    again after the block has ended. The client reconnects by itself, restores its registrations and subscriptions,
+    and logs background errors.
 
-    Entering connects to a server and starts the background work: keeping the registered addresses on each
-    session and reading the followed MCP servers. Leaving ends every subscription and closes the connection,
-    with which the server drops the addresses of the client. Background failures are logged and retried, never
-    raised into the block.
-
-    Calling a method outside the block raises RuntimeError. One block may be open at a time: entering the client
-    while it is open raises RuntimeError, and entering it again after its block has left reconnects.
+    Calling Nacos or entering a block can raise UnavailableError, UnansweredError, AuthError or ServerError; see
+    `asyncnacos.exceptions`.
     """
 
     def __init__(self, *, namespace: str = "", **kwargs: Unpack[ConnectionArgs]) -> None:
-        """Validate the arguments; nothing connects until the client is entered.
+        """Check the arguments. The client connects when its block starts.
 
         Args:
-            namespace: The namespace id, empty (the default) for the public one; letters, digits and `_-.:` only.
-            **kwargs: The arguments every client takes; see `ConnectionArgs`.
+            namespace: The namespace id. Empty means the public namespace.
+            **kwargs: See `ConnectionArgs`. There is no `storage`.
 
         Raises:
-            ValueError: An argument is missing, unknown, of the wrong type or out of range; `storage`, which
-                other clients take, is unknown here.
+            ValueError: An argument is missing, unknown or invalid.
         """
         self._settings = Settings.from_connection_args(namespace, **kwargs)
         self._entry = SingleEntry("McpRegistryClient")
@@ -92,13 +84,10 @@ class McpRegistryClient:
         self._stack = AsyncExitStack()
 
     async def __aenter__(self) -> Self:
-        """Connect and start the background work.
+        """Connect to a server, within the timeout.
 
         Raises:
-            UnavailableError: No server was ready within the timeout.
-            AuthError: The server refused the credentials.
-            ServerError: The login failed otherwise.
-            RuntimeError: The client is open already.
+            RuntimeError: The client is already open.
         """
         settings = self._settings
         namespace = settings.namespace or PUBLIC_NAMESPACE
@@ -126,22 +115,15 @@ class McpRegistryClient:
         await self._stack.__aexit__(exc_type, exc, traceback)
 
     async def get(self, name: str, *, version: str | None = None) -> McpServerInfo | None:
-        """Return an MCP server, asking the server each time.
+        """Read an MCP server, or return None if the name or version does not exist.
 
         Args:
             name: The name of the MCP server.
-            version: The version, or None (the default) for the latest, which is the server's to tell; see
-                `publish`.
-
-        Returns:
-            The MCP server, or None when the name, or the version, does not exist.
+            version: The version. None means the latest; see `publish`.
 
         Raises:
             ValueError: `name` or `version` is invalid.
-            UnsupportedError: The server has no MCP registry, as Nacos 2.
-            UnavailableError: No server answered.
-            AuthError: The server refused the permission.
-            ServerError: The server answered with another failure.
+            UnsupportedError: The server is Nacos 2, which has no MCP registry.
         """
         key = _key(name, version)
         opened = self._opened
@@ -159,51 +141,34 @@ class McpRegistryClient:
         transport: Literal["streamable-http", "sse"] = "streamable-http",
         latest: bool = False,
     ) -> None:
-        """Publish the definition of a new version of an MCP server; one that exists is refused, not overwritten.
+        """Publish a new version of an MCP server. A published version cannot be changed.
 
-        The first version of a name is its latest, whatever `latest` says. On Nacos 3.3, a version that follows
-        is not what `get` and `subscribe` return without a version, unless it is published with `latest`: the
-        server goes on answering them with the latest before it. Nacos 3.0 to 3.2 answer them with the version
-        published last, whatever `latest` says.
+        Publish from one place, such as a deployment step, not from every replica. Nacos does not guard against
+        publishes at the same time: they can overwrite or duplicate the definition.
 
-        Publish a version from one place, such as a step of its deployment, and not from each replica as it starts.
-        The server looks for the version and then writes it, without a lock, so of several publishes at once more
-        than one may succeed, and they overwrite or duplicate the definition; see
-        alibaba/nacos@3.3.1:ai/src/main/java/com/alibaba/nacos/ai/service/mcp/McpClientApplicationService.java:170
-
-        A publish that the connection fails on is not sent again: the server may have created the version, and
-        would then refuse the second one as a conflict.
-
-        Nacos 3.3.1, once it has moved its MCP servers to its newer storage some minutes after its first start,
-        answers about one publish in seven that it carried out with a ServerError of code 500, which says
-        `MCP serving Manifest does not match lifecycle desired state` or `MCP Server content does not exist`: it
-        reads back what it wrote and fails when the read does not show it yet, see
-        alibaba/nacos@3.3.1:ai/src/main/java/com/alibaba/nacos/ai/service/mcp/McpLifecycleOperationService.java:1272
-        The version is there all the same, so publishing it again raises ConflictError, and a `get` of it in the
-        same few milliseconds may fail likewise.
+        Nacos 3.3.1 gives false errors: some minutes after its first start, about one publish in seven raises a
+        ServerError (code 500) although it worked. The message is
+        `MCP serving Manifest does not match lifecycle desired state` or `MCP Server content does not exist`.
+        Publishing the version again raises ConflictError.
 
         Args:
-            name: The name of the MCP server: letters, digits and `-_/.`; the server refuses more than 50.
-            version: The version, which must not exist yet: letters, digits and `_-.:`. SemVer build metadata,
-                as in `1.0.0+build`, is not possible: the server would take it and never find it again.
-            description: What the MCP server is for.
-            tools: The tools, each as the JSON object of the MCP protocol, with `name` and `inputSchema` at
-                least, such as the `model_dump(by_alias=True)` of a tool of an MCP library. They are sent as
-                they are, and Nacos keeps the fields it knows.
-            path: The path of the MCP endpoint of each process, which `McpEndpoint.path` then is.
+            name: ASCII letters, digits and `-_/.`, at most 50.
+            version: ASCII letters, digits and `_-.:`. Others are refused, such as `1.0.0+build`:
+                Nacos would store them and never find them again.
+            description: What the server is for.
+            tools: JSON objects of the MCP protocol with at least `name` and `inputSchema`, for example from
+                `model_dump(by_alias=True)`. Nacos 3.0 and 3.1 keep only these two and `description`; 3.2 and 3.3
+                also keep `outputSchema`, `annotations` and `_meta`. None keeps `title`.
+            path: The path of the MCP endpoint in each process.
             transport: The MCP transport that the processes serve.
-            latest: Whether `get` and `subscribe` return this version from now on when asked for none, on
-                Nacos 3.3.
+            latest: On Nacos 3.3, whether this becomes the latest version; the first one always does. On 3.0 to 3.2
+                this has no effect: the version published last is the latest.
 
         Raises:
-            ValueError: An argument is invalid, or a tool lacks `name` or `inputSchema`, as one spelled
-                `input_schema` does.
-            ConflictError: The version exists already.
-            UnsupportedError: The server has no MCP registry, as Nacos 2.
-            UnavailableError: No server answered: as UnansweredError when the request was sent, so that the
-                version may exist.
-            AuthError: The server refused the permission.
-            ServerError: The server refused the definition otherwise.
+            ValueError: An argument is invalid, or a tool lacks `name` or `inputSchema`.
+            ConflictError: The version already exists.
+            UnansweredError: The version may have been created.
+            UnsupportedError: The server is Nacos 2, which has no MCP registry.
         """
         publication = msgspec.convert(
             {
@@ -239,6 +204,11 @@ class McpRegistryClient:
             tool_specification=wire.McpToolSpecification(tools=[dict(tool) for tool in tools]),
         )
         key = ServerKey(name=publication.name, version=publication.version)
+        # The server looks for the version and then writes it, without a lock, so publishes at once may all succeed; see
+        # alibaba/nacos@3.3.1:ai/src/main/java/com/alibaba/nacos/ai/service/mcp/McpClientApplicationService.java:170
+        # Once 3.3.1 has moved its MCP servers to its newer storage, it reads back what it wrote, and fails when the
+        # read does not show it yet; see
+        # alibaba/nacos@3.3.1:ai/src/main/java/com/alibaba/nacos/ai/service/mcp/McpLifecycleOperationService.java:1272
         try:
             # A release that a server handled would fail when sent again, for a version that it created.
             await opened.rpc.request(request, resource=resource(opened.namespace, key), idempotent=False)
@@ -248,37 +218,28 @@ class McpRegistryClient:
             raise ConflictError(exc.message, code=exc.code) from exc
 
     def register(self, name: str, ip: str, port: int, *, version: str) -> AbstractAsyncContextManager[None]:
-        """Keep the address of a process that serves an MCP server registered while the context is open.
+        """Register the address of an MCP server process while the `async with` block runs.
 
-        Open the block once the process listens, since clients connect to the address as soon as they read it, and
-        leave it before the process stops listening.
-        The address is registered again after each reconnection, and the server drops it when the connection
-        closes. The version is required: without one the server would look up the latest on each request, so a
-        reconnection could register the process for another version than the one it serves.
+        Clients connect as soon as they read the address: open the block once the process accepts connections, and
+        leave it before the process stops.
 
-        A connection holds one address of each version of an MCP server, and a second one would replace the
-        first on the server, so one block may be open at a time for a name and a version.
-
-        Entering the block and leaving it normally wait up to the timeout for the server to take the change;
-        leaving then leaves the rest to the background. Leaving by an exception or a cancellation leaves the
-        change to the background at once.
+        The address is registered again after a reconnection, and removed when the block ends, also by an exception
+        or a cancellation. If entering times out, the registration is undone.
 
         Args:
             name: The name of the MCP server.
-            ip: The IPv4 or IPv6 address that clients reach the process at; the server refuses a host name.
-            port: The port, from 1 to 65535.
-            version: The version that the process serves, which must be published.
+            ip: An IPv4 or IPv6 address, not a host name.
+            port: From 1 to 65535.
+            version: The version that the process serves, already published.
 
         Raises:
-            ValueError: `name`, `ip`, `port` or `version` is invalid, on calling.
-            RuntimeError: On entering, a block of the name and version is open already.
-            UnsupportedError: On entering, the server has no MCP registry, as Nacos 2.
-            UnavailableError: On entering, no server answered within the timeout: as UnansweredError when the
-                registration was sent, which is taken back in the background if it reached the server.
-            AuthError: On entering, the server refused the permission.
-            ServerError: On entering, the server refused the registration, such as for a version that is not
-                published.
+            ValueError: An argument is invalid.
+            RuntimeError: This client already has an open block for the name and version.
+            UnsupportedError: The server is Nacos 2, which has no MCP registry.
+            ServerError: The server refused, for example because the version is not published.
         """
+        # The version is required: without one the server looks up the latest on each request, so a reconnection could
+        # register the process for another version than the one it serves.
         registration = msgspec.convert({"name": name, "version": version, "ip": ip, "port": port}, _Registration)
         try:
             ipaddress.ip_address(registration.ip)
@@ -290,30 +251,23 @@ class McpRegistryClient:
     def subscribe(
         self, name: str, *, version: str | None = None
     ) -> AbstractAsyncContextManager[AsyncIterator[McpServerInfo | None]]:
-        """Follow an MCP server while the context is open.
+        """Follow an MCP server while the `async with` block runs.
 
-        The server pushes nothing of an MCP server, so the client reads it every 10 seconds. The iterator yields
-        the current value first, then each value that differs from the last one, whatever the order of its
-        endpoints, and None while the name, or the version, does not exist. After a restart of the server the
-        endpoints may be empty until the processes have registered again and the next read finds them. A reader that falls behind skips to
-        the latest value. The iteration ends when the client closes. A wait for the next value that is
-        cancelled, as by a timeout, loses nothing, and the iteration goes on.
+        The client checks Nacos every 10 seconds; if a check fails, you keep the last value. The iterator yields the
+        current value, then the new one after each change. It yields None while the name or version does not exist.
+        A slow reader skips to the latest value. The iteration ends when the client closes. A timeout around `anext`
+        ends only that wait and loses nothing.
 
-        Subscriptions of one name and version share their reads. A read that fails is retried in the
-        background, and the iteration keeps the last value meanwhile. If the client reconnects to a server
-        without an MCP registry, the iteration raises.
+        After a restart of Nacos, `endpoints` may be empty until the processes have registered again.
 
         Args:
             name: The name of the MCP server.
-            version: The version, or None (the default) for the latest, whichever it is at each read; see `get`.
+            version: The version. None follows the latest; see `publish`.
 
         Raises:
-            ValueError: `name` or `version` is invalid, on calling.
-            UnsupportedError: On entering, the server has no MCP registry, as Nacos 2; while iterating, the
-                client reconnected to such a server.
-            UnavailableError: On entering, no server answered within the timeout.
-            AuthError: On entering, the server refused the permission.
-            ServerError: On entering, the server answered with another failure.
+            ValueError: `name` or `version` is invalid.
+            UnsupportedError: The server is Nacos 2. Also raised while iterating, after a reconnection to such a
+                server.
         """
         return self._opened.subscriptions.subscribe(_key(name, version))
 

@@ -39,15 +39,18 @@ def to_wire(instance: Instance, *, ephemeral: bool) -> wire.Instance:
 class Registrations:
     """The ephemeral instances of the open `register` blocks of a client, kept on every session.
 
-    A connection holds one registration per service, which each register request replaces whole and a
-    deregister request removes whatever instance it names. So the client wants of each service the union of the
-    instances of its open blocks, which a Reconciler alone sends: one instance as a register request, several as
-    a batch, none as a deregistration. Instances are told apart by address, port and cluster, as the server does;
-    of two descriptions of one instance, the block opened later wins. Each new session is sent the union of
-    every service again, because a new connection holds nothing, and a request that failed may still reach the
-    server after the ones that followed it, so its service is sent the union once more `RESYNC` seconds later;
-    see Reconciler. Otherwise a registration is sent only when it changes, because the server pushes the service
-    to all of its subscribers each time, even when nothing changed, as the 3.3.1 server shows; see
+    A connection holds one registration per service. A register request replaces it whole, and a deregister request
+    removes it whole, whatever instance it names. So the client registers the union of the instances of all open
+    blocks of a service: one instance with a register request, several with a batch, none with a deregistration.
+    Like the server, it tells instances apart by address, port and cluster. If two blocks describe the same
+    instance, the block opened later wins.
+
+    A Reconciler alone sends the requests. It sends the union of every service on each new session, because a new
+    connection holds nothing. After a request that failed, it sends the union once more `RESYNC` seconds later,
+    because the failed request may still reach the server after newer ones.
+
+    Otherwise a registration is sent only when it changes. The server pushes the service to all of its subscribers
+    after each registration, even when nothing changed, as the 3.3.1 server shows; see
     alibaba/nacos@3.3.1:naming/src/main/java/com/alibaba/nacos/naming/core/v2/index/ClientServiceIndexesManager.java:136
     """
 
@@ -103,7 +106,7 @@ class Registrations:
         await self._reconciler.serve(session)
 
     def _add(self, key: ServiceKey, instances: tuple[Instance, ...]) -> object:
-        """Count a block that registers `instances` in, and return the handle that counts it out."""
+        """Add a block that registers `instances`, and return the handle that removes it."""
         block = object()
         self._blocks.setdefault(key, {})[block] = instances
         self._wanted[key] = _union(self._blocks[key].values())
@@ -123,7 +126,7 @@ class Registrations:
     async def _sync(self, session: Session, key: ServiceKey, instances: tuple[Instance, ...] | None) -> None:
         """Send the union of the open blocks of `key` on `session`.
 
-        A deregistration has to name an instance, whichever: one of the union sent last.
+        A deregistration must name an instance, no matter which, so it names one of those sent last.
         """
         # The session is asked to deregister only a service that it was sent, which the reconciler remembers.
         held = instances or cast("tuple[Instance, ...]", self._reconciler.last(key))

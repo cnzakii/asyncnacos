@@ -14,12 +14,12 @@ __all__ = [
 
 
 class NacosError(Exception):
-    """A Nacos operation failed.
+    """A Nacos operation failed. This is the base class of all exceptions in this module.
 
     Attributes:
-        message: What failed, in words.
-        code: The Nacos error code the server answered with, or None when the server sent none.
-        status: The HTTP status of a failed HTTP call, or None for a gRPC call or a failure in the client.
+        message: A description of the failure.
+        code: The Nacos error code from the server, or None if the server sent none.
+        status: The HTTP status of a failed HTTP call. None for a gRPC call or a failure in the client.
     """
 
     def __init__(self, message: str, *, code: int | None = None, status: int | None = None) -> None:
@@ -33,30 +33,40 @@ class NacosError(Exception):
 
 
 class AuthError(NacosError):
-    """Login failed, or the server refused the credentials or the permission of a request."""
+    """The server refused the login, or refused permission for a request."""
 
 
 class ConflictError(NacosError):
-    """What an operation relied on does not hold: a compare-and-swap publish found other content, a lease was lost,
-    or the version of an MCP server to publish exists already."""
+    """Something the operation relied on is no longer true.
+
+    For example: a compare-and-swap publish found other content, a lease was lost, or the MCP server version to
+    publish already exists.
+    """
 
 
 class LockLostError(ConflictError):
-    """A lease was lost before its block ended; the server may have given the lock to another owner."""
+    """A lease was lost before its block ended. The server may have given the lock to another owner."""
 
 
 class UnavailableError(NacosError):
-    """No server took the request: none was connected within the timeout, the server list could not be obtained, or
-    the client closed. Raised as itself, it means that the server did nothing; its subclass UnansweredError means
-    that the outcome is unknown."""
+    """No server handled the request, so nothing changed on the server.
+
+    For example, no server was connected within the timeout, the server list could not be obtained, or the client
+    closed.
+
+    The subclass UnansweredError is different: it means that the outcome is unknown.
+    """
 
 
 class UnansweredError(UnavailableError):
-    """A request was sent and no answer came, by a timeout or a lost connection: the server may have handled it."""
+    """The request was sent, but no answer came because of a timeout or a lost connection.
+
+    The outcome is unknown: the server may have handled the request.
+    """
 
 
 class UnsupportedError(NacosError):
-    """The connected server lacks the ability an operation needs."""
+    """The connected server does not support the operation."""
 
 
 class ServerError(NacosError):

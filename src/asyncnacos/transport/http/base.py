@@ -1,4 +1,4 @@
-"""HttpTransport, the contract of the HTTP calls, and HttpResponse, what they return."""
+"""HttpTransport, the interface for HTTP calls, and HttpResponse, their result."""
 
 from collections.abc import Mapping
 from typing import Protocol, runtime_checkable
@@ -51,7 +51,8 @@ class HttpTransport(Protocol):
             The answer, whatever its status.
 
         Raises:
-            UnavailableError: The server could not be reached or did not answer in time. The message names the
-                scheme, host and port only, never the path or the query, which may carry credentials.
+            UnavailableError: The server could not be reached or did not answer in time. The message contains only
+                the scheme, host and port. It never contains the path or the query, because they may carry
+                credentials.
         """
         ...

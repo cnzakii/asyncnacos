@@ -275,7 +275,8 @@ class NamingFuzzyWatchRequest(Request[NamingFuzzyWatchResponse], frozen=True):
     """Starts or stops watching the services that match a pattern.
 
     Attributes:
-        initializing: Whether this is the first request for the pattern on the connection.
+        initializing: Whether the client has not yet received all the service keys that matched when the watch
+            started.
         namespace: The namespace id.
         group_key_pattern: The pattern of the service keys to watch.
         received_group_keys: The service keys the client already knows.

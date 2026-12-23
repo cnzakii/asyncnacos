@@ -25,11 +25,11 @@ class PromptQuery(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class PromptVariable(msgspec.Struct, frozen=True, kw_only=True):
-    """One variable of the template of a prompt.
+    """One variable of a prompt template.
 
     Attributes:
-        name: The name, which the template holds as `{{name}}`.
-        default: The value when none is given, or None when the variable is required.
+        name: The name. The template refers to it as `{{name}}`.
+        default: The value to use when none is given, or None if the variable is required.
         description: What the variable stands for.
     """
 
@@ -44,7 +44,7 @@ class Prompt(msgspec.Struct, frozen=True, kw_only=True):
     Attributes:
         key: The key.
         version: The version.
-        template: The text, with its variables as Nacos keeps them: the client does not fill them in.
+        template: The text. Its variables are not filled in.
         variables: The variables of the template.
     """
 

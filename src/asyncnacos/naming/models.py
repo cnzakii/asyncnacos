@@ -24,10 +24,10 @@ __all__ = [
 ]
 
 DEFAULT_GROUP = "DEFAULT_GROUP"
-"""The group of a service whose group is not given."""
+"""The group used when you give none."""
 
 DEFAULT_CLUSTER = "DEFAULT"
-"""The cluster of an instance whose cluster is not given."""
+"""The cluster used when you give none."""
 
 T = TypeVar("T")
 
@@ -57,7 +57,7 @@ GroupPattern = Annotated[str, msgspec.Meta(pattern=r"\A(?:\*|\*?[A-Za-z0-9_.:-]+
 
 
 class ServiceKey(msgspec.Struct, frozen=True, kw_only=True, order=True):
-    """The identity of a service within the namespace of a client.
+    """The name and group that identify a service in a namespace.
 
     Attributes:
         service: The service name.
@@ -81,21 +81,19 @@ class ServicePattern(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class Instance(msgspec.Struct, frozen=True, kw_only=True):
-    """An instance as the client registers it.
+    """An instance to register.
 
-    Constructing one directly checks only the heartbeat settings of the metadata, and raises ValueError when they
-    break the rule below; the methods of `NamingClient` check every other constraint before sending it and raise
-    ValueError naming the field that breaks one.
+    Creating an Instance checks only the heartbeat settings; the client checks the rest. Both raise ValueError.
 
     Attributes:
-        ip: The address callers reach it at; not blank, without whitespace.
-        port: The port callers reach it at, from 0 to 65535.
-        weight: Its share of traffic relative to the other instances, from 0 to 10000; 0 receives none.
-        enabled: Whether callers may choose it.
-        cluster: The cluster it belongs to: ASCII letters, digits and `-`.
-        metadata: Free-form string properties. The heartbeat settings `preserved.heart.beat.interval`,
-            `preserved.heart.beat.timeout` and `preserved.ip.delete.timeout`, in milliseconds, must keep the
-            interval no greater than either timeout.
+        ip: The address that callers connect to: at most 128 characters, no whitespace or Chinese characters.
+        port: From 0 to 65535.
+        weight: The share of traffic, from 0 to 10000. With 0 it gets none.
+        enabled: Whether callers may use the instance.
+        cluster: ASCII letters, digits and `-`, at most 64.
+        metadata: Your own properties. Nacos reads `preserved.heart.beat.interval` (default 5000),
+            `preserved.heart.beat.timeout` (15000) and `preserved.ip.delete.timeout` (30000), in milliseconds. The
+            interval must not exceed either timeout.
     """
 
     ip: Annotated[str, msgspec.Meta(pattern=r"\A[^\s\u4E00-\u9FA5]+\Z", max_length=128)]
@@ -117,20 +115,20 @@ class Instance(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class ServiceInstance(msgspec.Struct, frozen=True, kw_only=True):
-    """An instance as the server reports it, or as failover data describes it.
+    """An instance read from the server or from failover data.
 
     Attributes:
-        ip: The address callers reach it at.
-        port: The port callers reach it at.
-        weight: Its share of traffic relative to the other instances.
+        ip: The address that callers connect to.
+        port: The port.
+        weight: The share of traffic.
         healthy: Whether the server considers it healthy.
-        enabled: Whether callers may choose it.
-        ephemeral: Whether it lives with the connection of its registrant rather than on the server.
-        cluster: The cluster it belongs to.
-        service: The service it belongs to.
-        group: The group of that service.
-        instance_id: The id the server assigned, or empty.
-        metadata: Free-form string properties.
+        enabled: Whether callers may use it.
+        ephemeral: Whether it is removed when its client disconnects.
+        cluster: The cluster.
+        service: The service name.
+        group: The group.
+        instance_id: The id from the server, or empty.
+        metadata: The properties it was registered with.
     """
 
     ip: str
@@ -146,11 +144,10 @@ class ServiceInstance(msgspec.Struct, frozen=True, kw_only=True):
     metadata: dict[str, str] = msgspec.field(default_factory=dict)
 
     def to_instance(self) -> Instance:
-        """Return the instance as a client registers it, such as to deregister a persistent instance.
+        """Return an `Instance` with the same data, for example to deregister it.
 
         Raises:
-            ValueError: The heartbeat settings in the metadata break the rule that `Instance` checks, as another
-                client may have registered them.
+            ValueError: Another client registered heartbeat settings that `Instance` does not allow.
         """
         return Instance(
             ip=self.ip,
@@ -166,7 +163,7 @@ InstancePredicate = Callable[[ServiceInstance], bool]
 """Selects the instances for which it returns True."""
 
 Balancer = Callable[[Sequence[ServiceInstance]], ServiceInstance | None]
-"""Picks one of the available instances it is given, never an empty sequence, or returns None to pick none."""
+"""Picks one of the available instances, or returns None. It never gets an empty sequence."""
 
 
 def is_available(instance: ServiceInstance) -> bool:
@@ -175,10 +172,7 @@ def is_available(instance: ServiceInstance) -> bool:
 
 
 def weighted_random(instances: Sequence[ServiceInstance]) -> ServiceInstance | None:
-    """Pick one of `instances` with a chance in proportion to its weight, or None when none has a positive weight.
-
-    It is the default Balancer.
-    """
+    """Pick an instance at random by weight, or return None if no weight is positive. This is the default balancer."""
     weighted = [instance for instance in instances if instance.weight > 0]
     if not weighted:
         return None
@@ -192,11 +186,11 @@ class ServiceInfo(msgspec.Struct, frozen=True, kw_only=True):
     Attributes:
         service: The service name.
         group: The group.
-        clusters: The clusters the instances were selected from, empty for all.
+        clusters: The selected clusters. Empty means all.
         instances: The instances.
-        checksum: The checksum the server gave the instances, or empty.
-        last_ref_time: When the server produced the value, in milliseconds since the epoch; 0 for local data.
-        reach_protection_threshold: Whether the server returned unhealthy instances to protect the callers.
+        checksum: The checksum from the server, or empty.
+        last_ref_time: The server time of the data, in milliseconds since the epoch; 0 for local data.
+        reach_protection_threshold: Whether the server also returned unhealthy instances, to protect the callers.
     """
 
     service: str
@@ -213,23 +207,17 @@ class ServiceInfo(msgspec.Struct, frozen=True, kw_only=True):
         return ServiceKey(service=self.service, group=self.group)
 
     def select_one(self, *, balancer: Balancer = weighted_random) -> ServiceInstance | None:
-        """Pick one of the available instances with `balancer`, such as for each request to the service.
-
-        Only the healthy, enabled instances of a positive weight reach the balancer, so a balancer need not check
-        them, and it is not called when there is none.
+        """Pick one healthy, enabled instance with a positive weight, or return None.
 
         Args:
-            balancer: Picks one of the available instances; by default, by weight at random.
-
-        Returns:
-            The instance, or None when none is available or the balancer picks none.
+            balancer: Picks one of these instances; by default at random, by weight.
         """
         available = [instance for instance in self.instances if is_available(instance)]
         return balancer(available) if available else None
 
 
 class Page(msgspec.Struct, Generic[T], frozen=True, kw_only=True):
-    """One page of a listing.
+    """One page of a list.
 
     Attributes:
         items: The items of the page.
@@ -244,7 +232,7 @@ class ServiceKeyEvent(msgspec.Struct, frozen=True, kw_only=True):
     """A service started or stopped matching a fuzzy watch.
 
     Attributes:
-        kind: `added` when it started matching, `removed` when it stopped.
+        kind: `added` or `removed`.
         key: The service.
     """
 

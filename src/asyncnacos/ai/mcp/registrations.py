@@ -26,13 +26,16 @@ _DEREGISTER = "deregisterEndpoint"
 class Registrations:
     """The addresses of the open `register` blocks of a client, kept on every session.
 
-    The server keeps the addresses of one version of an MCP server as the ephemeral instances of a service of
-    its own, of which a connection holds one: a second register request replaces the first without a word, as
-    the 3.3.1 server shows. So a client has one block per MCP server and version, and a Reconciler alone sends
-    its address: on each new session, because a new connection holds nothing, and once more `RESYNC` seconds
-    after a request that failed, which may still reach the server after the ones that followed it; see
-    Reconciler. Otherwise an address is sent only when its block opens, because the server pushes the service to
-    its subscribers each time, as it does for the instances of the naming service.
+    The server keeps the addresses of one version of an MCP server as the ephemeral instances of a service. A
+    connection holds one of them: a second register request silently replaces the first, as the 3.3.1 server shows.
+    So a client has one block per MCP server and version.
+
+    A Reconciler alone sends the address. It sends it on each new session, because a new connection holds nothing.
+    After a request that failed, it sends it once more `RESYNC` seconds later, because the failed request may still
+    reach the server after newer ones.
+
+    Otherwise an address is sent only when its block opens. The server pushes the service to its subscribers after
+    each registration, as it does for the instances of the naming service.
     """
 
     def __init__(self, rpc: Rpc, *, namespace: str, backoff: Backoff, timeout: float) -> None:

@@ -112,16 +112,18 @@ class _Open(msgspec.Struct, frozen=True):
 
 
 class ConfigClient:
-    """A client of the Nacos configuration service, open while its `async with` block runs.
+    """A client for the Nacos configuration service.
 
-    Entering connects to a server and starts the background work: listening to the watched configurations on
-    each session, reading their failover data and saving snapshots. Leaving normally ends every watch, saves
-    pending snapshots and closes the connection after answering the push in progress. Leaving by an exception or
-    a cancellation releases everything at once. Background failures are logged and retried, never raised into
-    the block.
+    The client works only inside its `async with` block; outside it, methods raise RuntimeError. You can enter it
+    again after the block has ended.
 
-    Calling a method outside the block raises RuntimeError. One block may be open at a time: entering the client
-    while it is open raises RuntimeError, and entering it again after its block has left reconnects.
+    The client reconnects by itself, restores its watches and logs background errors.
+
+    With a `storage`, a failover file overrides the server. If the server fails, the last snapshot is used, unless
+    the server refused the permission.
+
+    Calling Nacos or entering a block can raise UnavailableError, UnansweredError, AuthError or ServerError; see
+    `asyncnacos.exceptions`.
     """
 
     def __init__(
@@ -131,16 +133,15 @@ class ConfigClient:
         app_name: str | None = None,
         **kwargs: Unpack[ClientArgs],
     ) -> None:
-        """Validate the arguments; nothing connects until the client is entered.
+        """Check the arguments. The client connects when its block starts.
 
         Args:
-            filters: Applied in order to what is published, and in reverse order to what is read.
-            app_name: The name of the application, sent as the `AppName` label of the connection and as the
-                `appName` of each publish.
-            **kwargs: The arguments every client takes; see `ClientArgs`.
+            filters: Change the content when publishing and reading; see `ConfigFilter`.
+            app_name: The name of your application, sent with the connection and each publish.
+            **kwargs: See `ClientArgs`.
 
         Raises:
-            ValueError: An argument is missing, unknown, of the wrong type or out of range.
+            ValueError: An argument is missing, unknown or invalid.
         """
         options = msgspec.convert({"filters": filters, "app_name": app_name}, _Options)
         self._settings = Settings.from_args(**kwargs)
@@ -151,13 +152,10 @@ class ConfigClient:
         self._stack = AsyncExitStack()
 
     async def __aenter__(self) -> Self:
-        """Connect and start the background work.
+        """Connect to a server, within the timeout.
 
         Raises:
-            UnavailableError: No server was ready within the timeout.
-            AuthError: The server refused the credentials.
-            ServerError: The login failed otherwise.
-            RuntimeError: The client is open already.
+            RuntimeError: The client is already open.
         """
         settings = self._settings
         labels = {} if self._app_name is None else {"AppName": self._app_name}
@@ -193,26 +191,14 @@ class ConfigClient:
         await self._stack.__aexit__(exc_type, exc, traceback)
 
     async def get(self, data_id: str, *, group: str = DEFAULT_GROUP) -> ConfigItem | None:
-        """Read a configuration.
-
-        Failover data of the key wins over the server. A server that answers that the configuration is being
-        written is asked again with the backoff within the timeout. When the server fails, for any reason but a
-        refused permission, the last snapshot of the key is returned instead. The filters read the result in
-        reverse order.
+        """Read a configuration, or return None if it does not exist.
 
         Args:
-            data_id: The data id: letters, digits and `_-.:`.
-            group: The group, of the same characters.
-
-        Returns:
-            The configuration, or None when it does not exist.
+            data_id: ASCII letters, digits and `_-.:`, at most 256.
+            group: The same characters, at most 128.
 
         Raises:
             ValueError: `data_id` or `group` is invalid.
-            UnavailableError: No server answered, or the configuration was still being written at the timeout,
-                and there is no snapshot of the key.
-            AuthError: The server refused the permission, whether or not there is a snapshot.
-            ServerError: The server answered with another failure and there is no snapshot of the key.
         """
         return await self._opened.configs.get(_key(data_id, group))
 
@@ -225,31 +211,22 @@ class ConfigClient:
         type: str | None = None,
         cas_md5: str | None = None,
     ) -> None:
-        """Create or replace a configuration, after the filters processed it in order.
+        """Create or replace a configuration.
 
-        The server may acknowledge the write before `get` and `watch` can see it, by some tens to hundreds of
-        milliseconds, so a read right after a publish may still return the previous content.
-
-        A publish that the connection fails on is sent again within the timeout, except one with `cas_md5`: the
-        server may have written it, and would then refuse it the second time.
+        A read right after a publish may return the old content for up to a few hundred milliseconds.
 
         Args:
-            data_id: The data id: letters, digits and `_-.:`.
-            content: The content, which must not be blank.
-            group: The group, of the same characters as `data_id`.
-            type: The content type, such as `yaml`; None stores `text`.
-            cas_md5: Publish only if the stored content has this MD5, such as `ConfigItem.md5`. A configuration
-                that does not exist is created whatever the MD5, and the server does not guard the creation: of
-                two publishes that create it at once, both may succeed, the last one winning.
+            data_id: See `get`.
+            content: The content; not blank.
+            group: See `get`.
+            type: The content type, such as `yaml`. None means `text`.
+            cas_md5: Publish only if the stored content has this MD5, such as `ConfigItem.md5`. A configuration that
+                does not exist is created anyway, and two publishes that create it at once may both succeed.
 
         Raises:
-            ValueError: `data_id`, `group` or `content` is invalid.
-            ConflictError: The stored content no longer has the MD5 `cas_md5`.
-            UnavailableError: No server answered. With `cas_md5`, as UnansweredError when the connection failed
-                after the publish was sent: the outcome is then unknown, and reading the configuration tells
-                whether it was written.
-            AuthError: The server refused the permission.
-            ServerError: The server answered with another failure.
+            ValueError: An argument is invalid.
+            ConflictError: The stored content does not have the MD5 `cas_md5`.
+            UnansweredError: The content may have been written; read it to find out.
         """
         arguments = {"data_id": data_id, "group": group, "content": content, "type": type}
         await self._opened.configs.publish(
@@ -257,78 +234,54 @@ class ConfigClient:
         )
 
     async def remove(self, data_id: str, *, group: str = DEFAULT_GROUP) -> None:
-        """Delete a configuration; deleting one that does not exist succeeds.
-
-        Args:
-            data_id: The data id.
-            group: The group.
+        """Delete a configuration. Deleting one that does not exist succeeds.
 
         Raises:
             ValueError: `data_id` or `group` is invalid.
-            UnavailableError: No server answered.
-            AuthError: The server refused the permission.
-            ServerError: The server answered with another failure.
         """
         await self._opened.configs.remove(_key(data_id, group))
 
     def watch(
         self, data_id: str, *, group: str = DEFAULT_GROUP
     ) -> AbstractAsyncContextManager[AsyncIterator[ConfigItem | None]]:
-        """Follow a configuration while the context is open.
+        """Follow a configuration while the `async with` block runs.
 
-        The iterator yields the current value first, as `get` reads it, then the latest value after each change:
-        None while the configuration does not exist. A reader that falls behind skips to the latest value. The
-        iteration ends when the client closes. A wait for the next value that is cancelled, as by a timeout,
-        loses nothing, and the iteration goes on.
+        The iterator yields the current value, then the new one after each change. It yields None while the
+        configuration does not exist. A slow reader skips to the latest value. The iteration ends when the client
+        closes. A timeout around `anext` ends only that wait and loses nothing.
 
-        Failover data of the key wins over the server, and a change to it is seen within 5 seconds. Once it is
-        deleted, the iteration returns to the server value, or keeps the failover value until the server sends
-        one.
-
-        Watches of one key share one listen on the server. Entering the first of them waits for the listen and
-        the first read; leaving the last of them normally stops the listen.
+        A change to failover data is seen within 5 seconds.
 
         Args:
-            data_id: The data id.
-            group: The group.
+            data_id: See `get`.
+            group: See `get`.
 
         Raises:
-            ValueError: `data_id` or `group` is invalid, on calling.
-            UnavailableError: On entering, no server answered within the timeout and there is no snapshot of the
-                key.
-            AuthError: On entering, the server refused the permission, whether or not there is a snapshot.
-            ServerError: On entering, the server refused to listen to the key or to read it, and there is no
-                snapshot of the key.
+            ValueError: `data_id` or `group` is invalid.
         """
         return self._opened.watches.watch(_key(data_id, group))
 
     def fuzzy_watch(
         self, data_id_pattern: str, *, group_pattern: str = "*"
     ) -> AbstractAsyncContextManager[AsyncIterator[ConfigKeyEvent]]:
-        """Follow which configurations of the namespace match the patterns while the context is open.
+        """Follow which configurations match a pattern while the `async with` block runs.
 
-        Needs Nacos 3. A pattern is exact, `*`, `prefix*`, `*suffix` or `*infix*`. The iterator yields an `added`
-        event for each matching key the server reports, then `added` and `removed` events as keys start and stop
-        matching. A reader that falls behind gets at most one pending event per key, and none for a key that came
-        and went meanwhile. The iteration ends when the client closes. A wait for the next event that is
-        cancelled, as by a timeout, loses nothing, and the iteration goes on.
+        Needs Nacos 3. A pattern is an exact name, `*`, `prefix*`, `*suffix` or `*infix*`.
 
-        Watches of one pattern share one watch on the server, which is watched again after each reconnection. If
-        the client reconnects to a server that cannot keep the watch, the iteration raises; a watch started
-        afterwards starts afresh.
+        The iterator yields an `added` event for each current match, then `added` and `removed` events as matches
+        change. A slow reader gets only the net change of each configuration. The iteration ends when the client
+        closes. A timeout around `anext` ends only that wait and loses nothing.
 
         Args:
-            data_id_pattern: The pattern of the data ids.
-            group_pattern: The pattern of the groups; every group by default.
+            data_id_pattern: The pattern for data ids.
+            group_pattern: The pattern for groups.
 
         Raises:
-            ValueError: A pattern is invalid, on calling.
-            UnsupportedError: On entering, the server has no fuzzy watch; while iterating, the client
-                reconnected to such a server.
-            UnavailableError: On entering, no server answered.
-            AuthError: On entering, the server refused the permission.
-            ServerError: On entering, the server refused the watch, such as for too many patterns; while
-                iterating, it refused it again after a reconnection.
+            ValueError: A pattern is invalid.
+            UnsupportedError: The server has no fuzzy watch. Also raised while iterating, after a reconnection to
+                such a server.
+            ServerError: The server refused the watch. Also raised while iterating, for too many patterns or
+                matches.
         """
         watched = msgspec.convert({"data_id": data_id_pattern, "group": group_pattern}, ConfigPattern)
         return self._opened.fuzzy.watch(watched)

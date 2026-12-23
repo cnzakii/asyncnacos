@@ -6,10 +6,11 @@ __all__ = ["SingleEntry"]
 
 
 class SingleEntry:
-    """The guard of a client's `with` or `async with` block, entered first on entering and left last on leaving.
+    """Allows only one open `with` or `async with` block of a client at a time.
 
-    While a block holds it, entering the client again, nested, from another task or from another thread, raises
-    instead of replacing the state of the open block; once the block has left, the client may be entered again.
+    The client enters it first and leaves it last. While a block is open, entering the client again raises, whether
+    nested, from another task or from another thread. This protects the state of the open block. Once the block has
+    left, the client may be entered again.
     """
 
     def __init__(self, name: str) -> None:

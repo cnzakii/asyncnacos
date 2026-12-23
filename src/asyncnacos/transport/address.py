@@ -12,7 +12,7 @@ DEFAULT_PORT = 8848
 
 
 class Address(msgspec.Struct, frozen=True, order=True):
-    """The HTTP address of a Nacos server; its gRPC port is derived from it."""
+    """The host and HTTP port of a Nacos server. The gRPC port is derived from the HTTP port."""
 
     host: str
     port: int = DEFAULT_PORT
@@ -20,6 +20,10 @@ class Address(msgspec.Struct, frozen=True, order=True):
     @classmethod
     def parse(cls, text: str, *, default_port: int = DEFAULT_PORT) -> "Address":
         """Parse `host`, `host:port`, `[ipv6]:port` or a bare IP address.
+
+        Args:
+            text: The address.
+            default_port: The port to use if `text` has none.
 
         Raises:
             ValueError: The text is not an address.

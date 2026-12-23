@@ -16,7 +16,7 @@ _GROUP = "DEFAULT_GROUP"
 
 
 async def query(rpc: Rpc, namespace: str, wanted: PromptQuery, session: Session | None = None) -> Prompt | None:
-    """Read a prompt from the server; None when the server answers that there is none to read.
+    """Read a prompt from the server; None if there is none to read, see `PromptClient.get`.
 
     Args:
         rpc: The transport.

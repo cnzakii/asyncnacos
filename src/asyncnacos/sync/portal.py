@@ -34,13 +34,13 @@ _Base = asyncio.ProactorEventLoop if sys.platform == "win32" else asyncio.Select
 
 
 class EventLoop(_Base):
-    """The default event loop of the platform, which drops what another thread hands it once it has closed.
+    """The default event loop of the platform, except that it ignores what other threads hand it once it has closed.
 
-    On Windows, grpc.aio hands the completion of each call to the loop that made it from a thread of its own,
-    also after that loop has closed, and the RuntimeError of a closed loop stops that thread, after which no gRPC
-    call of the process completes; see
-    grpc@v1.85.4:src/python/grpcio/grpc/_cython/_cygrpc/aio/completion_queue.pyx.pxi:117 and :178. A completion
-    that arrives after its loop closed belongs to a call that has ended, so dropping it loses nothing.
+    This matters on Windows. There, a thread of grpc.aio hands the completion of each call to the loop that made the
+    call, even after that loop has closed. The RuntimeError of a closed loop would stop that thread, and then no
+    gRPC call in the process would complete; see
+    grpc@v1.85.4:src/python/grpcio/grpc/_cython/_cygrpc/aio/completion_queue.pyx.pxi:117 and :178. A completion that
+    arrives after its loop closed belongs to a call that has ended, so dropping it loses nothing.
     """
 
     def call_soon_threadsafe(
@@ -61,8 +61,9 @@ _PORTAL_OPTIONS: dict[str, Any] = {"loop_factory": EventLoop} if sys.platform ==
 def _result(future: Future[T]) -> T:
     """Return the result of `future`, waking the main thread regularly so that its signal handlers run.
 
-    A signal that another thread receives, or that arrives just before the main thread starts to block, leaves a
-    wait without a timeout blocked, and its handler, such as the one of Ctrl+C, unrun until the wait ends.
+    Python runs signal handlers, such as the one of Ctrl+C, only in the main thread. If another thread receives the
+    signal, or if it arrives just before the main thread starts to block, a wait without a timeout goes on and the
+    handler does not run until it ends.
     """
     if threading.current_thread() is not threading.main_thread():
         return future.result()
@@ -78,10 +79,12 @@ def _result(future: Future[T]) -> T:
 class _Waits:
     """The waits of the main thread for the event loop, during which Ctrl+C is deferred.
 
-    Python raises KeyboardInterrupt between any two bytecodes, also while the main thread holds the lock of a
-    Future that it waits on; the event loop then blocks on that lock for good when it completes the future, and
-    the process hangs. While the main thread waits, Ctrl+C instead cancels the innermost wait in the event loop,
-    and KeyboardInterrupt is raised once the outermost wait ends, as asyncio.run does; a second Ctrl+C raises it at
+    Python can raise KeyboardInterrupt between any two bytecodes, even while the main thread holds the lock of a
+    Future that it waits on. The event loop would then block on that lock for good when it completes the future, and
+    the process would hang.
+
+    So while the main thread waits, the first Ctrl+C only cancels the innermost wait in the event loop.
+    KeyboardInterrupt is raised once the outermost wait ends, as asyncio.run does. A second Ctrl+C raises it at
     once. Nothing changes in other threads, or while a handler other than Python's own handles SIGINT.
     """
 
@@ -273,14 +276,16 @@ class _Open(msgspec.Struct, frozen=True):
 class Portal:
     """The event loop of a blocking client, in a thread of its own while the client's `with` block runs.
 
-    Entering starts an asyncio event loop in a new thread and enters the async client in it. Leaving leaves the
-    client there, which ends the iterations, then ends the contexts that other threads still hold open, cancels
-    whatever else runs and joins the thread. An exception of a block reaches the async context it leaves as it
-    is; an interrupt, such as KeyboardInterrupt, cancels that context instead and reaches the caller as it is.
-    Ctrl+C while the main thread waits for the event loop is deferred; see `_Waits`.
-    The methods may be called from several threads at once; called outside the block, or from a thread that runs
-    an event loop, they raise RuntimeError. One block may be open at a time; entering again while it is open
-    raises RuntimeError.
+    Entering starts an asyncio event loop in a new thread and enters the async client in it. Leaving first leaves
+    the async client, which ends the iterations. It then ends the contexts that other threads still hold open,
+    cancels whatever else runs and joins the thread.
+
+    An exception of a block reaches the async context as it is. An interrupt, such as KeyboardInterrupt, cancels
+    that context instead and reaches the caller as it is. Ctrl+C while the main thread waits for the event loop is
+    deferred; see `_Waits`.
+
+    The methods may be called from several threads at once. They raise RuntimeError outside the block, or in a
+    thread that runs an event loop. Entering again while the block is open raises RuntimeError.
     """
 
     def __init__(self, client: AbstractAsyncContextManager[object], *, name: str) -> None:
@@ -341,9 +346,10 @@ class Portal:
     ) -> AbstractContextManager[T]:
         """Make an async context manager in the event loop now, and return a blocking one that holds it open.
 
-        An exception of the blocking block reaches the async context manager as it is, and leaves the blocking
-        one unwrapped; an interrupt, such as KeyboardInterrupt, cancels the async context manager instead, also
-        one that arrives while it is entered: the entering stops, or what was entered meanwhile is left again.
+        An exception of the blocking block reaches the async context manager as it is, and leaves the blocking one
+        unwrapped. An interrupt, such as KeyboardInterrupt, cancels the async context manager instead. If it arrives
+        during the entering, the entering stops, or what was entered meanwhile is left again.
+
         Entering raises RuntimeError when the client closes before the async context manager is entered.
         """
         return self._bridge(self._opened, func, *args, **kwargs)
@@ -353,9 +359,9 @@ class Portal:
     ) -> AbstractContextManager[Iterator[T]]:
         """Like `enter`, for an async context manager that yields an async iterator.
 
-        The blocking context manager yields a plain iterator, each step of which blocks until the async iterator
-        yields; it ends when the async iterator ends, and when the client closes, also while the body of the
-        iteration runs in another thread.
+        The blocking context manager yields a plain iterator. Each step blocks until the async iterator yields. It
+        ends when the async iterator ends or the client closes, even while another thread runs the body of the
+        iteration.
         """
         opened = self._opened
         return self._iterating(opened, self._bridge(opened, func, *args, **kwargs))

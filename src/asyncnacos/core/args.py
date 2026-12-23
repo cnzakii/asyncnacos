@@ -1,5 +1,4 @@
-"""ConnectionArgs, the arguments every client takes; ClientArgs, which adds those of the clients that keep data of
-a namespace; Settings, their validated form."""
+"""The arguments of the clients: ConnectionArgs, ClientArgs, and Settings, their validated form."""
 
 import sys
 from collections.abc import Sequence
@@ -27,28 +26,33 @@ _CONTEXT_PATH = r"\A(/[^/?#\s]+)*\Z"
 
 
 class ConnectionArgs(TypedDict):
-    """The keyword arguments that every client takes: how to reach the servers. `LockClient` takes these alone,
-    and `McpRegistryClient` and `PromptClient` these and a namespace.
+    """The arguments that every client takes: how to reach the servers.
 
-    Constructing a client only validates them; nothing connects until the client is entered.
+    `LockClient` takes only these. `McpRegistryClient` and `PromptClient` also take a `namespace`. `ConfigClient`
+    and `NamingClient` take `ClientArgs`.
+
+    Creating a client only checks the arguments. The client connects when you enter its `with` or `async with`
+    block.
 
     Attributes:
-        servers: The servers, as `host[:port]` strings (port 8848 by default) or a ServerSource such as
+        servers: The servers, as `host[:port]` strings (the default port is 8848) or a ServerSource such as
             `AddressServer`.
-        auth: The credentials, such as `PasswordAuth`; None (the default) when the servers need none.
-        tls: TLS for gRPC and for the login transport that the client creates; None (the default) for plaintext.
-        http_scheme: The scheme of the login calls, `http` or `https`. None (the default) means `https` when `tls`
-            is given and `http` otherwise; set it when only one of gRPC and HTTP uses TLS.
-        timeout: Seconds that entering waits for a connection, and the limit of each request, retries included;
-            3.0 by default.
-        backoff: The delays between failed rounds of connection attempts, between retries of background work and
-            between the requests that a server answers busy, such as a read of a configuration being written.
-        http: The transport of the login calls, which the caller keeps open around the client. None (the default)
-            means an `HttpxTransport` that the client creates when `auth` is given; it ignores the proxy
+        auth: The credentials, such as `PasswordAuth`. None (the default) if the servers need none.
+        tls: TLS settings for gRPC, and for the login calls unless you pass `http`. None (the default) means
+            plaintext.
+        http_scheme: `http` or `https` for the login calls. None (the default) means `https` if `tls` is given, else
+            `http`. Set it when only one of gRPC and HTTP uses TLS.
+        timeout: Seconds to wait for a connection when you enter the client. It also limits each request, including
+            its retries. The default is 3.0.
+        backoff: The delays between failed rounds of connection attempts, between retries of background work, and
+            between tries of a request while the server is busy.
+        http: The transport for the login calls. You must keep it open while the client is open. None (the default)
+            means that the client creates an `HttpxTransport` if `auth` is given. That one ignores the proxy
             environment variables, so pass your own transport to use a proxy.
-        grpc_port_offset: Added to the port of a server to get its gRPC port; 1000 by default. It may be negative.
-        context_path: The path prefix of the Nacos web application, empty or starting with `/`; `/nacos` by
-            default.
+        grpc_port_offset: Added to the port of a server to get its gRPC port. The default is 1000. It may be
+            negative.
+        context_path: The path prefix of the Nacos web application: empty, or starting with `/`. The default is
+            `/nacos`.
     """
 
     servers: ServerSource | Sequence[str]
@@ -63,12 +67,13 @@ class ConnectionArgs(TypedDict):
 
 
 class ClientArgs(ConnectionArgs):
-    """The keyword arguments of `ConfigClient` and `NamingClient`: `ConnectionArgs` and where their data lives.
+    """The arguments of `ConfigClient` and `NamingClient`: `ConnectionArgs`, a namespace and a storage.
 
     Attributes:
-        namespace: The namespace id, empty (the default) for the public one; letters, digits and `_-.:` only.
-        storage: Where snapshots are saved and failover data is read, such as `FileStorage`; None (the default)
-            keeps none.
+        namespace: The namespace id, with letters, digits and `_-.:` only. Empty (the default) means the public
+            namespace.
+        storage: Where to save snapshots and read failover data, such as `FileStorage`. None (the default) means no
+            snapshots and no failover data.
     """
 
     namespace: NotRequired[str]
@@ -80,7 +85,7 @@ class _Addresses(msgspec.Struct, frozen=True):
 
 
 class Settings(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
-    """ClientArgs after validation, with the defaults filled in; see it and ConnectionArgs for each attribute."""
+    """The validated ClientArgs with defaults filled in; ClientArgs and ConnectionArgs document the attributes."""
 
     servers: ServerSource
     namespace: Annotated[str, msgspec.Meta(pattern=_NAME)] = ""
@@ -109,15 +114,14 @@ class Settings(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
 
     @classmethod
     def from_connection_args(cls, namespace: str = "", /, **kwargs: Unpack[ConnectionArgs]) -> Self:
-        """Validate the arguments of the constructor of a client that takes `ConnectionArgs` alone, or with a
-        namespace of its own.
+        """Validate the arguments of a client that takes `ConnectionArgs`, with or without a namespace.
 
         Args:
-            namespace: The namespace of a client that takes one beside `ConnectionArgs`.
-            **kwargs: The arguments of the constructor.
+            namespace: The namespace, for a client that takes one.
+            **kwargs: The other arguments of the constructor.
 
         Raises:
-            ValueError: As `from_args` raises; `namespace` and `storage` are unknown arguments among `kwargs`.
+            ValueError: As in `from_args`. `namespace` and `storage` are unknown arguments in `kwargs`.
         """
         unknown = sorted(kwargs.keys() - ConnectionArgs.__required_keys__ - ConnectionArgs.__optional_keys__)
         if unknown:

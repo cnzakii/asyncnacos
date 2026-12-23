@@ -1,11 +1,16 @@
-"""An async-first client for Nacos 2.x and 3.x.
+"""An async client for Nacos 2.x and 3.x.
 
-Each service has a client in its own package: `asyncnacos.config.ConfigClient` for configurations,
-`asyncnacos.naming.NamingClient` for service discovery, `asyncnacos.lock.LockClient` for distributed locks and
-`asyncnacos.ai.McpRegistryClient` and `asyncnacos.ai.PromptClient` for the MCP and Prompt registries.
-`asyncnacos.sync` holds their blocking counterparts. This package exports what the clients share: their arguments
-(`ConnectionArgs`, and `ClientArgs` for the first two), server sources, authentication, the HTTP transport, local
-storage, TLS, the backoff policy and the exceptions.
+Each service has its own client:
+
+- `asyncnacos.config.ConfigClient`: configurations.
+- `asyncnacos.naming.NamingClient`: service discovery.
+- `asyncnacos.lock.LockClient`: distributed locks.
+- `asyncnacos.ai.McpRegistryClient`: the MCP registry.
+- `asyncnacos.ai.PromptClient`: the Prompt registry.
+
+`asyncnacos.sync` has a blocking version of each client. This package exports what the clients share: their
+arguments (`ConnectionArgs` and `ClientArgs`), server lists, authentication, the HTTP transport, local storage, TLS,
+the backoff policy and the exceptions.
 """
 
 from .auth import AccessKeyAuth, AuthProvider, PasswordAuth

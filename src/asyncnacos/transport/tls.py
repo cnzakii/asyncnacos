@@ -1,4 +1,4 @@
-"""TLS, the certificates and trust settings of the gRPC channels and the HTTP requests."""
+"""TLS, the certificates and trust settings of the gRPC and HTTP connections."""
 
 import os
 import ssl
@@ -8,20 +8,18 @@ __all__ = ["TLS"]
 
 
 class TLS:
-    """The TLS settings shared by the gRPC channels and the HTTP transport.
+    """TLS settings for gRPC and HTTP connections. The server certificate is always verified.
 
-    The server certificate is always verified. The PEM files are read once, when the settings are made, into the
-    bytes of the gRPC channels and the SSL context of the HTTP requests, so that no connection reads a file and
-    both transports use the same certificates. A change to the files later has no effect: to rotate a certificate,
-    make new settings and a new client with them.
+    The PEM files are read once, when you create this object. Later changes to the files have no effect. To rotate a
+    certificate, create a new `TLS` and a new client that uses it.
 
     Attributes:
-        ca: The PEM certificates of the authorities that sign the server certificate, or None for the default roots:
-            those that gRPC bundles for the gRPC channels, and the system ones for the HTTP requests.
+        ca: The PEM certificates of the authorities to trust. None means the default roots: those bundled with gRPC
+            for gRPC connections, and those of the system for HTTP.
         cert: The PEM client certificate chain, for servers that require mutual TLS, or None.
         key: The PEM private key of `cert`, or None.
-        server_name: The name to check in the server certificate instead of the host being connected to, or None.
-        ssl_context: The context of the HTTP requests, which trusts `ca` and presents `cert` with `key`.
+        server_name: The name to check in the server certificate. None means the host being connected to.
+        ssl_context: The SSL context for HTTP. It trusts `ca` and presents `cert`.
     """
 
     def __init__(
@@ -32,10 +30,10 @@ class TLS:
         key: str | os.PathLike[str] | None = None,
         server_name: str | None = None,
     ) -> None:
-        """Read the PEM files and build the SSL context of the HTTP requests.
+        """Read the PEM files.
 
         Args:
-            ca: The PEM file of the certificate authorities, or None for the default roots.
+            ca: The PEM file of the authorities to trust, or None for the default roots.
             cert: The PEM file of the client certificate chain, or None.
             key: The PEM file of the private key of `cert`, or None.
             server_name: The name to check in the server certificate, or None for the host being connected to.

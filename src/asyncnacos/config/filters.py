@@ -9,16 +9,16 @@ __all__ = ["ConfigFilter"]
 
 @runtime_checkable
 class ConfigFilter(Protocol):
-    """Transforms content between the caller and the server, such as by encrypting it.
+    """Changes content on its way to and from the server, for example to encrypt it.
 
-    A client applies its filters to a publish in order, and to what it reads in reverse order. A filter runs in
-    the event loop and must not block it.
+    Several filters apply in order when publishing and in reverse order when reading, also to failover and snapshot
+    data. A filter runs in the event loop, so it must not block.
     """
 
     def on_publish(self, draft: ConfigDraft) -> ConfigDraft:
-        """Return the draft to send instead of `draft`."""
+        """Return the draft to publish in place of `draft`."""
         ...
 
     def on_read(self, item: ConfigItem) -> ConfigItem:
-        """Return the item to hand to the caller instead of `item`."""
+        """Return the item to give the caller in place of `item`."""
         ...

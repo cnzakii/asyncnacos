@@ -30,39 +30,28 @@ class _Open(msgspec.Struct, frozen=True):
 
 
 class PromptClient:
-    """A read-only client of the Prompt registry of Nacos, open while its `async with` block runs.
+    """A read-only client for the Prompt registry of Nacos. Needs Nacos 3.2.
 
-    Nacos keeps versions of each prompt, under a key: a template, and the variables it holds. Labels, such as
-    `prod`, name a version each, and can be moved. A program reads a prompt with `get`, or follows it with
-    `subscribe`; publishing prompts and filling in their templates are not the client's work.
+    It does not publish prompts or fill in templates. Prompts are private by default: with authentication on, a
+    read-only account may get None for a prompt that exists; see https://github.com/alibaba/nacos/issues/16097
 
-    The Prompt registry needs Nacos 3.2 or later. A server declares no ability for it, so an earlier one is not
-    told apart when the client connects, but by the first read, which raises UnsupportedError.
+    The client works only inside its `async with` block; outside it, methods raise RuntimeError. You can enter it
+    again after the block has ended. The client reconnects by itself, restores its subscriptions and logs background
+    errors.
 
-    A prompt is private to its owner by default, so an account that may only read, on a server with
-    authentication on, can get None for a prompt that exists; see
-    https://github.com/alibaba/nacos/issues/16097
-
-    The client keeps no local copy of what it reads, so it takes no `storage`.
-
-    Entering connects to a server and starts reading the followed prompts in the background. Leaving ends every
-    subscription and closes the connection. Background failures are logged and retried, never raised into the
-    block.
-
-    Calling a method outside the block raises RuntimeError. One block may be open at a time: entering the client
-    while it is open raises RuntimeError, and entering it again after its block has left reconnects.
+    Calling Nacos or entering a block can raise UnavailableError, UnansweredError, AuthError or ServerError; see
+    `asyncnacos.exceptions`.
     """
 
     def __init__(self, *, namespace: str = "", **kwargs: Unpack[ConnectionArgs]) -> None:
-        """Validate the arguments; nothing connects until the client is entered.
+        """Check the arguments. The client connects when its block starts.
 
         Args:
-            namespace: The namespace id, empty (the default) for the public one; letters, digits and `_-.:` only.
-            **kwargs: The arguments every client takes; see `ConnectionArgs`.
+            namespace: The namespace id. Empty means the public namespace.
+            **kwargs: See `ConnectionArgs`. There is no `storage`.
 
         Raises:
-            ValueError: An argument is missing, unknown, of the wrong type or out of range; `storage`, which
-                other clients take, is unknown here.
+            ValueError: An argument is missing, unknown or invalid.
         """
         self._settings = Settings.from_connection_args(namespace, **kwargs)
         self._entry = SingleEntry("PromptClient")
@@ -70,13 +59,10 @@ class PromptClient:
         self._stack = AsyncExitStack()
 
     async def __aenter__(self) -> Self:
-        """Connect and start the background work.
+        """Connect to a server, within the timeout.
 
         Raises:
-            UnavailableError: No server was ready within the timeout.
-            AuthError: The server refused the credentials.
-            ServerError: The login failed otherwise.
-            RuntimeError: The client is open already.
+            RuntimeError: The client is already open.
         """
         settings = self._settings
         namespace = settings.namespace or PUBLIC_NAMESPACE
@@ -102,28 +88,23 @@ class PromptClient:
         await self._stack.__aexit__(exc_type, exc, traceback)
 
     async def get(self, key: str, *, version: str | None = None, label: str | None = None) -> Prompt | None:
-        """Return a version of a prompt, asking the server each time.
+        """Read a prompt: the given version, the version of a label, or the latest.
 
-        Without `version` and `label` it is the latest. A label that the prompt does not have is not an error:
-        the server answers with the latest; see
-        alibaba/nacos@3.3.1:ai/src/main/java/com/alibaba/nacos/ai/service/prompt/PromptOperationServiceImpl.java:1014
-        So both may not be given.
+        A label that the prompt does not have also gives the latest version, without an error. When the latest
+        version is taken offline, Nacos 3.3 makes another one the latest; Nacos 3.2 returns None until a new version
+        is published.
 
         Args:
             key: The key of the prompt.
-            version: The version to read.
-            label: The label whose version to read, such as `prod`.
+            version: The version.
+            label: The label, such as `prod`. Not together with `version`.
 
         Returns:
-            The prompt, or None when the server answers that there is none to read: the key or the version does
-            not exist, the version is not online, or the account may not see the prompt.
+            The prompt, or None if it does not exist, is offline or is not visible to the account.
 
         Raises:
             ValueError: An argument is blank, or both `version` and `label` are given.
-            UnavailableError: No server answered.
-            AuthError: The server refused the permission.
-            UnsupportedError: The server has no Prompt registry, as before Nacos 3.2.
-            ServerError: The server answered with another failure.
+            UnsupportedError: The server is older than Nacos 3.2.
         """
         wanted = _query(key, version, label)
         opened = self._opened
@@ -132,29 +113,22 @@ class PromptClient:
     def subscribe(
         self, key: str, *, version: str | None = None, label: str | None = None
     ) -> AbstractAsyncContextManager[AsyncIterator[Prompt | None]]:
-        """Follow a version of a prompt while the context is open.
+        """Follow a prompt while the `async with` block runs.
 
-        The server pushes nothing of a prompt, so the client reads it every 10 seconds. The iterator yields the
-        current value first, then each value that differs from the last one, and None while `get` would return
-        None. A reader that falls behind skips to the latest value. The iteration ends when the client closes. A
-        wait for the next value that is cancelled, as by a timeout, loses nothing, and the iteration goes on.
-
-        Subscriptions of one key, version and label share their reads. A read that fails is retried in the
-        background, and the iteration keeps the last value meanwhile. If the client reconnects to a server
-        without a Prompt registry, the iteration raises.
+        The client checks Nacos every 10 seconds; if a check fails, you keep the last value. The iterator yields the
+        current value, then the new one after each change. It yields None while `get` would return None. A slow
+        reader skips to the latest value. The iteration ends when the client closes. A timeout around `anext` ends
+        only that wait and loses nothing.
 
         Args:
             key: The key of the prompt.
-            version: The version to follow; see `get`.
-            label: The label to follow, whichever version it names at each read; see `get`.
+            version: See `get`.
+            label: See `get`. If the label moves, you get its new version.
 
         Raises:
-            ValueError: An argument is blank, or both `version` and `label` are given, on calling.
-            UnavailableError: On entering, no server answered within the timeout.
-            AuthError: On entering, the server refused the permission.
-            UnsupportedError: On entering, the server has no Prompt registry, as before Nacos 3.2; while
-                iterating, the client reconnected to such a server.
-            ServerError: On entering, the server answered with another failure.
+            ValueError: An argument is blank, or both `version` and `label` are given.
+            UnsupportedError: The server is older than Nacos 3.2. Also raised while iterating, after a reconnection
+                to such a server.
         """
         return self._opened.subscriptions.subscribe(_query(key, version, label))
 
@@ -173,6 +147,8 @@ class PromptClient:
 
 
 def _query(key: str, version: str | None, label: str | None) -> PromptQuery:
+    # The server answers a label that the prompt does not have with the latest version; see
+    # alibaba/nacos@3.3.1:ai/src/main/java/com/alibaba/nacos/ai/service/prompt/PromptOperationServiceImpl.java:1014
     if version is not None and label is not None:
         raise ValueError("Pass `version` or `label`, not both")
     return msgspec.convert({"key": key, "version": version, "label": label}, PromptQuery)

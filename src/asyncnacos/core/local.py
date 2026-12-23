@@ -22,16 +22,20 @@ V = TypeVar("V")
 
 
 class LocalData(Generic[V]):
-    """The local copies of one service's data: failover data that overrides the server, and snapshots of it.
+    """The local copies of one service's data: failover data that overrides the server, and snapshots of server data.
 
-    A read takes the failover data of a key if there is any, else asks the server, else, when the server fails for
-    any reason but a refused permission, takes the last snapshot. What the server sent is only remembered by the
-    caller; a writer task of this object saves the latest remembered value of each key, so that a caller, such as
-    a push handler, never waits for the disk, and skips a value equal to the one last saved for its key, which it
-    keeps in memory. A save that fails is reported by the shared policy, as a warning, and the
-    next value remembered for its key is saved even when it is equal. The writer runs while the object is entered
-    with `async with`; leaving normally saves what is still pending, while an exception or a cancellation drops
-    it. Without a storage, there is no failover data, no snapshot is kept and a read fails when the server does.
+    A read takes the failover data of a key if there is any, else asks the server. If the server fails for any
+    reason but a refused permission, the read takes the last snapshot.
+
+    `remember` only notes what the server sent, so a caller such as a push handler never waits for the disk. A
+    writer task saves the latest remembered value of each key. It skips a value equal to the last one saved for its
+    key, which it keeps in memory. A save that fails is reported by the shared policy, as a warning, and the next
+    value of the key is saved even when it is equal.
+
+    The writer runs while the object is entered with `async with`. Leaving normally saves what is still pending; an
+    exception or a cancellation drops it.
+
+    Without a storage, there is no failover data and no snapshot, and a read fails when the server does.
     """
 
     def __init__(

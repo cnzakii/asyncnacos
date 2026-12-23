@@ -22,11 +22,9 @@ _V4_KEY_SUFFIX = "aliyun_v4_request"
 
 
 class AccessKeyAuth:
-    """Signs each request with an access key and a secret key; `login` yields the provider itself as the signer.
+    """Signs requests with an access key and a secret key.
 
-    Config and AI requests carry `Spas-AccessKey`, `Timestamp` and `Spas-Signature`; naming requests carry `ak`,
-    `data` and `signature`; lock requests carry `ak` only. With a region, `signatureVersion: v4` is added where a
-    signature is made, which then uses a key derived from the secret key.
+    Lock requests carry the access key but no signature.
     """
 
     def __init__(
@@ -37,9 +35,10 @@ class AccessKeyAuth:
         Args:
             access_key: The access key.
             secret_key: The secret key that signs requests.
-            region_id: The region of the server. When set, signatures use a key derived from the secret key, the
-                current UTC date and this region (signature version v4) instead of the secret key itself.
-            clock: Returns the current time in seconds since the epoch, which the signatures include.
+            region_id: The region of the server. If set, requests use signature version v4, which signs with a key
+                derived from the secret key, the current UTC date and the region. If None, the secret key itself
+                signs.
+            clock: Returns the current time in seconds since the epoch. Signatures include the time.
 
         Raises:
             ValueError: The access key or the secret key is blank.
@@ -63,7 +62,7 @@ class AccessKeyAuth:
         timeout: float,
         backoff: Backoff,
     ) -> AsyncGenerator[Signer]:
-        """Yield this provider, whose credentials need no login and never expire."""
+        """Yield this provider as the signer. Its credentials need no login and never expire."""
         yield self
 
     def refresh(self) -> None:

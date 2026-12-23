@@ -15,35 +15,26 @@ __all__ = ["SyncPromptClient"]
 
 
 class SyncPromptClient:
-    """A blocking read-only client of the Prompt registry of Nacos, open while its `with` block runs.
+    """The blocking version of `asyncnacos.ai.PromptClient`, which documents the methods.
 
-    It runs an `asyncnacos.ai.PromptClient` on an event loop in a thread of its own, which entering starts and
-    leaving stops; see that class and its methods for what they do. Each method blocks until its async
-    counterpart returns. The methods may be called from several threads at once. Called outside the block, or
-    from a thread that runs an event loop, they raise RuntimeError.
+    The client works only inside its `with` block. Methods raise RuntimeError outside it, or in a thread that runs
+    an event loop. Several threads can use the client at once.
     """
 
     def __init__(self, *, namespace: str = "", **kwargs: Unpack[ConnectionArgs]) -> None:
-        """Validate the arguments; nothing starts until the client is entered.
-
-        Args:
-            namespace: The namespace id, empty (the default) for the public one.
-            **kwargs: The arguments every client takes; see `ConnectionArgs`.
+        """Check the arguments, which are those of `asyncnacos.ai.PromptClient`.
 
         Raises:
-            ValueError: An argument is missing, unknown, of the wrong type or out of range.
+            ValueError: An argument is missing, unknown or invalid.
         """
         self._client = ai.PromptClient(namespace=namespace, **kwargs)
         self._portal = Portal(self._client, name="SyncPromptClient")
 
     def __enter__(self) -> Self:
-        """Start the event loop thread, connect and start the background work.
+        """Start the event loop thread and connect to a server, within the timeout.
 
         Raises:
-            UnavailableError: No server was ready within the timeout.
-            AuthError: The server refused the credentials.
-            ServerError: The login failed otherwise.
-            RuntimeError: The client is open already, or the calling thread runs an event loop.
+            RuntimeError: The client is already open, or the calling thread runs an event loop.
         """
         self._portal.__enter__()
         return self
@@ -54,20 +45,13 @@ class SyncPromptClient:
         self._portal.__exit__(exc_type, exc, traceback)
 
     def get(self, key: str, *, version: str | None = None, label: str | None = None) -> Prompt | None:
-        """Return a version of a prompt, or None when there is none to read.
-
-        See `asyncnacos.ai.PromptClient.get`.
-        """
+        """Read a prompt, or return None if there is none to read; see `asyncnacos.ai.PromptClient.get`."""
         return self._portal.call(self._client.get, key, version=version, label=label)
 
     def subscribe(
         self, key: str, *, version: str | None = None, label: str | None = None
     ) -> AbstractContextManager[Iterator[Prompt | None]]:
-        """Follow a version of a prompt while the context is open.
-
-        See `asyncnacos.ai.PromptClient.subscribe`. The context yields a plain iterator. The iteration ends
-        when the client closes.
-        """
+        """Follow a prompt while the block runs; see `asyncnacos.ai.PromptClient.subscribe`."""
         return self._portal.iterate(self._client.subscribe, key, version=version, label=label)
 
     def is_healthy(self) -> bool:

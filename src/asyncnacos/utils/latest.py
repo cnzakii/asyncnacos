@@ -1,7 +1,8 @@
-"""Latest, a value that readers follow without falling behind, and Derived, what a step makes of its values.
+"""Latest, a value that readers follow without falling behind, and Derived, which maps its values through a step.
 
-Both read as `asyncio.Queue.get` does: a wait that is cancelled, as by a timeout around `anext`, reads nothing, and
-the reader goes on with the next `anext`. An async generator could not, since a cancellation ends it.
+Both can be read as safely as `asyncio.Queue.get`: if a wait is cancelled, as by a timeout around `anext`, it reads
+nothing and the reader goes on with the next `anext`. An async generator could not do this, because a cancellation
+ends it.
 """
 
 from collections import deque
@@ -79,11 +80,11 @@ class _Reader(Generic[T]):
 
 
 class Derived(Generic[T, U]):
-    """The values that `step` makes of each value of `source`, none or several, read one at a time.
+    """The values that `step` makes of each value of `source`, read one at a time. A step may make none or several.
 
-    It reads as safely as `source`: the read of `source` is its only wait, and nothing waits between that read
-    and the return of the first value `step` made of it, so a cancellation loses no value. `step` may keep
-    state between calls, such as the last value it made.
+    A cancellation loses no value. The only wait is the read of `source`, and nothing waits between that read and
+    the return of the first value `step` made of it. `step` may keep state between calls, such as the last value it
+    made.
     """
 
     def __init__(self, source: AsyncIterator[T], step: Callable[[T], Iterable[U]]) -> None:

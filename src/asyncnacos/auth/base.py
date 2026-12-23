@@ -14,7 +14,7 @@ __all__ = ["AuthProvider"]
 
 @runtime_checkable
 class AuthProvider(Protocol):
-    """Credentials that a client attaches to its requests."""
+    """Provides the credentials that a client adds to its requests."""
 
     def login(
         self,
@@ -26,13 +26,13 @@ class AuthProvider(Protocol):
         timeout: float,
         backoff: Backoff,
     ) -> AbstractAsyncContextManager[Signer]:
-        """Hold the credentials of one client while the context is open.
+        """Log in, and keep the credentials valid while the context is open.
 
-        Entering obtains what the signer needs, such as a token, and raises if it cannot; whatever must be renewed
-        is renewed in the background until the context exits, and sooner when the signer is asked to refresh.
+        Entering gets what the signer needs, such as a token, and raises if it cannot. Credentials that expire are
+        renewed in the background until the context exits. `Signer.refresh` asks for an earlier renewal.
 
         Args:
-            http: The transport of the HTTP calls, such as a login.
+            http: The transport for HTTP calls, such as a login.
             servers: Returns the current server list.
             scheme: `http` or `https`.
             context_path: The path prefix of the Nacos web application, such as `/nacos`.
@@ -44,7 +44,7 @@ class AuthProvider(Protocol):
 
         Raises:
             AuthError: The server refused the credentials.
-            ServerError: A server answered with another failure and none accepted the credentials.
+            ServerError: A server answered with another failure, and no server accepted the credentials.
             UnavailableError: No server answered.
         """
         ...

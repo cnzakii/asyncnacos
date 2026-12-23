@@ -1,4 +1,4 @@
-"""ServerSource, the contract of a server list source."""
+"""ServerSource, the interface for a source of the server list."""
 
 from collections.abc import AsyncIterator, Sequence
 from contextlib import AbstractAsyncContextManager
@@ -11,13 +11,15 @@ __all__ = ["ServerSource"]
 
 @runtime_checkable
 class ServerSource(Protocol):
-    """Where a client learns the servers it may connect to."""
+    """Provides the list of servers that a client may connect to."""
 
     def watch(self) -> AbstractAsyncContextManager[AsyncIterator[Sequence[Address]]]:
         """Follow the server list while the context is open.
 
-        The iterator yields the current non-empty list first, then each changed list. Entering the context
-        raises UnavailableError when the first list cannot be obtained; later failures keep the last list and
-        are logged.
+        The iterator yields the current list, which is not empty, then each changed list. After the first list, a
+        failure is logged and the last list stays in use.
+
+        Raises:
+            UnavailableError: On entering, the first list could not be obtained.
         """
         ...

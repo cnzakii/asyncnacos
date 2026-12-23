@@ -35,7 +35,7 @@ class _Envelope(msgspec.Struct, frozen=True, kw_only=True):
 
 
 def _canonical(key: StorageKey) -> StorageKey:
-    """Return key with the empty namespace spelled as the public one, which Nacos treats as the same."""
+    """Return `key` with an empty namespace replaced by `public`. Nacos treats the two as the same."""
     return msgspec.structs.replace(key, namespace=key.namespace or PUBLIC_NAMESPACE)
 
 
@@ -126,46 +126,42 @@ async def _load(path: Path) -> bytes | None:
 class FileStorage:
     """A Storage that keeps snapshots and failover data as files under one root directory.
 
-    The root serves one Nacos cluster, since keys do not carry the server address. Both trees are
-    created on demand, and the namespace `public` and the empty namespace share one directory.
+    Use a separate root for each Nacos cluster, because the paths do not include the server address. The empty
+    namespace is stored as `public`.
 
-    Snapshots live under `{root}/snapshot/`, one JSON file per key. They are for the client alone:
-    every directory and file name is a short hint followed by a digest, such as
-    `snapshot/public/config/DEFAULT_GROUP-3f.../app_yaml-9a....json`. The digest keeps names that
-    differ only by case or Unicode normalization apart on case-insensitive file systems, and keeps
-    any length or reserved name valid. The file is JSON that holds the key beside the data, which is
-    the JSON the client saves, embedded as is, such as `{"key": {...}, "data": {"content": ...}}`. A
-    file that is damaged or holds another key is ignored. A snapshot is private to the user (mode 0600).
-    A crash may leave a `.*.tmp` file beside a snapshot; it is never read.
+    Snapshots are in `{root}/snapshot/`, one JSON file per key. Only the client uses them. Each path is made of
+    short hints and digests, such as `snapshot/public-ef.../config-b7.../DEFAULT_GROUP-12.../app_yaml-0b....json`. A
+    snapshot is private to the user (mode 0600). A file that is damaged or holds another key is ignored. A crash may
+    leave a `.*.tmp` file beside a snapshot; it is never read.
 
-    Failover files under `{root}/failover/` are written by an operator, so their names are the key
-    as is, except that `/ \\ : * ? " < > | %` and control characters become `%XX`. A config key
-    reads the file content as is, a naming key reads a `.json` file; for example:
+    Failover files are in `{root}/failover/`. An operator writes them, and the client only reads them. For a
+    configuration, the file holds the content as is. For a service, it is a `.json` file. For example:
 
     ```
     {root}/failover/public/config/DEFAULT_GROUP/application.yaml
     {root}/failover/public/naming/DEFAULT_GROUP/orders.json
     ```
 
-    A key whose name cannot be a file name, which is an empty field, `.`, `..`, a name ending in a
-    dot or a space, a Windows device name such as `CON` or `NUL.txt`, or one over 255 bytes, has no
-    failover and loads as None. On a case-insensitive file system, a failover file also serves the
-    keys that differ from its name only by case, so keep one spelling per key.
+    In the directory and file names, write `/ \\ : * ? " < > | %` and control characters as `%XX`.
 
-    A field of a key that is not valid Unicode text, such as a lone surrogate, raises ValueError.
+    Some names cannot be file names, so their keys have no failover data: an empty group or name, `.`, `..`, a name
+    that ends in a dot or a space, a Windows device name such as `CON` or `NUL.txt`, and a name over 255 bytes.
+
+    On a case-insensitive file system, a failover file also applies to keys that differ from it only by case. Use
+    one spelling per key.
     """
 
     def __init__(self, root: str | os.PathLike[str]) -> None:
-        """Create a store rooted at `root`, which is created on the first save.
+        """Set the root directory.
 
         Args:
-            root: The local directory that holds both trees.
+            root: The local directory for snapshots and failover data. The first save creates it.
         """
         self._snapshots = Path(root) / "snapshot"
         self._failover = Path(root) / "failover"
 
     async def load_snapshot(self, key: StorageKey) -> bytes | None:
-        """Return the snapshot of `key`, or None when it is missing, unreadable, damaged or of another key.
+        """Return the snapshot of `key`, or None if it is missing, unreadable, damaged or of another key.
 
         Raises:
             ValueError: A field of `key` is not valid Unicode text, such as a lone surrogate.
@@ -188,11 +184,11 @@ class FileStorage:
         """Replace the snapshot of `key` atomically.
 
         Args:
-            key: What the data belongs to.
-            data: A JSON document, which the file holds as is; other data is not saved, with a warning.
+            key: The key of the data.
+            data: A JSON document. Anything else is not saved, and a warning is logged.
 
         Raises:
-            OSError: The file could not be written; the previous snapshot stays.
+            OSError: The file could not be written. The previous snapshot is still in place.
             ValueError: A field of `key` is not valid Unicode text, such as a lone surrogate.
         """
         path = _snapshot_path(self._snapshots, key)
@@ -203,7 +199,11 @@ class FileStorage:
             _logger.warning("Could not save the snapshot %s; keeping the previous one: %s", path, error)
 
     async def load_failover(self, key: StorageKey) -> bytes | None:
-        """Return the failover file of `key` as is, or None when it is missing or cannot be read."""
+        """Return the content of the failover file of `key`, or None if it is missing or cannot be read.
+
+        Raises:
+            ValueError: A field of `key` is not valid Unicode text, such as a lone surrogate.
+        """
         path = _failover_path(self._failover, key)
         if path is None:
             return None

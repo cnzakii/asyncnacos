@@ -38,16 +38,17 @@ class LockNotificationType(enum.StrEnum):
 
 
 class LockInstance(msgspec.Struct, frozen=True, kw_only=True, rename="camel", omit_defaults=True):
-    """A lock and who holds or awaits it.
+    """A lock, and the owner that holds it or asks for it.
 
     Attributes:
         key: The name of the lock.
-        expired_time: How long the lock lives, in milliseconds.
+        expired_time: How long the server keeps the lock unless it is renewed, in milliseconds.
         params: Extra properties of the lock.
         lock_type: The kind of lock, `NACOS_LOCK`, `REENTRANT` or `NON_REENTRANT`.
-        owner: Identifies the holder.
-        wait_time: How long to wait for the lock, in milliseconds, or -1 to not wait.
-        waiter_retry: Whether the request retries a wait that the server cancelled.
+        owner: Identifies who holds the lock or asks for it.
+        wait_time: How long the server keeps the owner in its queue of waiters, in milliseconds, or -1 to not wait.
+        waiter_retry: Whether the owner asks again from the queue. The server then grants the lock only if the owner
+            is at the head of the queue.
     """
 
     key: str | None = None

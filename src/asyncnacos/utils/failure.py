@@ -1,5 +1,8 @@
-"""How background work logs its failures: report_failure and report_recovery track them per task, and log_failure
-and log_recovery write the log lines."""
+"""How background work logs its failures and recoveries.
+
+report_failure and report_recovery track the failures of each task; log_failure and log_recovery write the log
+lines.
+"""
 
 import logging
 from collections.abc import Iterable
@@ -44,17 +47,18 @@ def log_recovery(actions: Iterable[str]) -> None:
 def report_failure(error: Exception, action: str, delay: float | None = None) -> None:
     """Log a failure of background work, which is retried after `delay` seconds unless `delay` is None.
 
-    A NacosError, such as an unreachable server, or an OSError, such as a full disk, is a warning; any other
-    exception is a bug and is logged as an error with its traceback. Only the first failure of an action in a
-    task is logged so; its repeats are logged at debug level until the task calls `report_recovery`, so that an
-    outage does not flood the log. Background work, such as a transport's or a login's, catches every Exception
-    and reports it here, then retries, or goes on without what failed, so that no failure reaches the caller.
+    Background work, such as a transport's or a login's, catches every Exception and reports it here. It then
+    retries, or goes on without what failed, so that no failure reaches the caller.
+
+    A NacosError, such as an unreachable server, or an OSError, such as a full disk, is a warning. Any other
+    exception is a bug and is logged as an error with its traceback. Only the first failure of an action in a task
+    is logged so. Repeats are logged at debug level until the task calls `report_recovery`, so that an outage does
+    not flood the log.
 
     Args:
         error: What the work raised.
         action: What failed, completing "Could not ...", such as "listen to the watched configurations".
-        delay: Seconds until the retry, or None when the message names no delay, as when the work goes on without
-            what failed.
+        delay: Seconds until the retry. None logs no delay, as when the work goes on without what failed.
     """
     failing = _current()
     log_failure(error, action, delay, repeated=action in failing.actions)
@@ -62,10 +66,9 @@ def report_failure(error: Exception, action: str, delay: float | None = None) ->
 
 
 def report_recovery() -> None:
-    """Note that the background work of the current task succeeded, which logs once after the failures it reported.
+    """Log that the background work of the current task recovered, if it reported a failure since the last recovery.
 
-    Call it after each success of work that reports its failures with `report_failure`; it logs nothing unless a
-    failure was reported since the last recovery.
+    Call it after each success of work that reports its failures with `report_failure`.
     """
     failing = _failing.get()
     if failing is None or failing.task != anyio.get_current_task().id or not failing.actions:

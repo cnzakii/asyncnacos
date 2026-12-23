@@ -1,4 +1,4 @@
-"""The AI service: the clients of the MCP and Prompt registries, McpRegistryClient and PromptClient, and models."""
+"""The AI service: McpRegistryClient, PromptClient and their models."""
 
 from .mcp import McpEndpoint, McpRegistryClient, McpServerInfo
 from .prompt import Prompt, PromptClient, PromptVariable
